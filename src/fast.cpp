@@ -1179,7 +1179,7 @@ size_t FastEngine::place_group(int G, uint8_t * base, size_t cap, bool measure) 
 // visit-major groups). Fastest prompt setting that fits `free_bytes` (0: no limit): the largest group, smaller
 // groups, then (oneMKL) the built-in kernels (lib_dropped). The constructor allocates exactly this; the automatic
 // chunk search compares chunks with it (prompt_score).
-FastEngine::MemPlan FastEngine::plan_memory(const Model & m, int n_ctx, int TB, int kv_bits, uint64_t free_bytes) {
+FastEngine::MemPlan FastEngine::plan_memory(const Model & m, int n_ctx, int TB, int kv_bits, uint64_t free_bytes, int n_seq) {
     if (const char * e = getenv("INK_KV")) kv_bits = atoi(e);
     const bool kv4 = kv_bits == 4;
     const Hparams & h = m.hp;
@@ -1193,8 +1193,8 @@ FastEngine::MemPlan FastEngine::plan_memory(const Model & m, int n_ctx, int TB, 
         // its own earlier tokens still need
         const int len = h.is_swa[ip] ? std::min(h.n_swa + TB, n_ctx) : n_ctx;
         mp.kv_len.push_back(len);
-        mp.kv_bytes += 2ull * len * kvb;
-        need += 2ull * len * kvb + (uint64_t) h.conv_channels() * 3 * sizeof(float);
+        mp.kv_bytes += 2ull * len * kvb * std::max(1, n_seq);  // every parallel sequence has its own caches
+        need += (2ull * len * kvb + (uint64_t) h.conv_channels() * 3 * sizeof(float)) * std::max(1, n_seq);
     }
     need += 16ull << 20;  // decode activations, logits, job tables (B580, UD-Q2_K_XL: ~7 MB allocated; was allowed 64)
     const size_t TD = (size_t) TB * D;
@@ -1305,8 +1305,10 @@ double FastEngine::prompt_score(const MemPlan & mp, int TB) {
     return 1000.0 / ms;
 }
 
-FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_graph, int prompt_chunk, int kv_bits)
+FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_graph, int prompt_chunk, int kv_bits, int n_seq)
     : q_(q), m_(m), hp_(m.hp), n_ctx_(n_ctx), TB_(prompt_chunk), vuse_graph_(use_graph) {
+    n_seq_ = std::max(1, n_seq);
+    use_graph_ = use_graph;
     if (const char * e = getenv("INK_KV")) kv_bits = atoi(e);
     if (kv_bits != 8 && kv_bits != 4) throw std::runtime_error("fast engine: KV cache bits must be 8 or 4");
     kv4_ = kv_bits == 4;
@@ -1317,7 +1319,7 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
     const int kvw = h.n_head_kv * HD;
     max_chunks_ = std::max((n_ctx + FCH - 1) / FCH, (std::min(h.n_swa, n_ctx) + 63) / 64);
 
-    const MemPlan mp = plan_memory(m, n_ctx, TB_, kv_bits, describe(q_.get_device()).free_bytes);
+    const MemPlan mp = plan_memory(m, n_ctx, TB_, kv_bits, describe(q_.get_device()).free_bytes, n_seq_);
     if (mp.lib_dropped && lib_required)  // the automatic chunk search tries a smaller chunk with oneMKL first
         throw std::runtime_error("the oneMKL prompt path does not fit at prompt chunk " + std::to_string(TB_));
     kv_len_ = mp.kv_len;
@@ -1343,6 +1345,18 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
         vs_.push_back(dev<sycl::half>((size_t) kv_len_[s] * kvw / 32));
         hist_.push_back(dev<float>((size_t) h.conv_channels() * 3));
         q_.fill(hist_.back(), 0.0f, (size_t) h.conv_channels() * 3);
+    }
+    seqs_.resize(n_seq_);  // seqs_[active] is an empty parking place
+    for (int sq = 1; sq < n_seq_; ++sq) {
+        SeqState & st = seqs_[sq];
+        for (int s = 0; s < h.n_slot(); ++s) {
+            st.kc.push_back(dev<int8_t>((size_t) kv_len_[s] * kv_val_bytes(kvw)));
+            st.vc.push_back(dev<int8_t>((size_t) kv_len_[s] * kv_val_bytes(kvw)));
+            st.ks.push_back(dev<sycl::half>((size_t) kv_len_[s] * kvw / 32));
+            st.vs.push_back(dev<sycl::half>((size_t) kv_len_[s] * kvw / 32));
+            st.hist.push_back(dev<float>((size_t) h.conv_channels() * 3));
+            q_.fill(st.hist.back(), 0.0f, (size_t) h.conv_channels() * 3);
+        }
     }
     token_ = dev<int32_t>(1);
     pos_ = dev<int32_t>(1);
@@ -1568,6 +1582,48 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
                      (mp.need - mp.check_bytes) / 1048576.0, mp.check_bytes / 1048576.0, describe(q_.get_device()).free_bytes / 1048576.0);
     prepare_jobs();
     if (use_graph) build_graph();
+}
+
+void FastEngine::swap_seq(SeqState & st) {
+    std::swap(kc_, st.kc);
+    std::swap(vc_, st.vc);
+    std::swap(ks_, st.ks);
+    std::swap(vs_, st.vs);
+    std::swap(hist_, st.hist);
+    std::swap(graphs_, st.graphs);
+    std::swap(cpu_seq_, st.cpu_seq);
+    std::swap(seg_cache_, st.seg_cache);
+    for (int i = 0; i < 4; ++i) {
+        std::swap(vgraphs_[i], st.vgraphs[i]);
+        std::swap(vsegs_[i], st.vsegs[i]);
+        std::swap(vsegk_[i], st.vsegk[i]);
+    }
+    std::swap(vhist_, st.vhist);
+}
+
+void FastEngine::make_vhist() {
+    if (vhist_) return;
+    vhist_ = sycl::malloc_device<float *>((size_t) hp_.n_slot(), q_);
+    if (!vhist_) throw std::runtime_error("fast engine: allocation failed");
+    allocs_.push_back(vhist_);
+    std::vector<float *> hp(hist_.begin(), hist_.end());
+    q_.memcpy(vhist_, hp.data(), hp.size() * sizeof(float *)).wait();
+}
+
+void FastEngine::select_seq(int s) {
+    if (s < 0 || s >= n_seq_) throw std::runtime_error("fast engine: no sequence " + std::to_string(s));
+    if (s == cur_seq_) return;
+    if (link_ || tgt_feats_) throw std::runtime_error("fast engine: parallel sequences without tensor parallel and draft models");
+    q_.wait();
+    const bool graphed = !graphs_.empty();  // recording worked for the sequence so far
+    swap_seq(seqs_[cur_seq_]);  // park the active sequence
+    swap_seq(seqs_[s]);         // bring s in
+    cur_seq_ = s;
+    vn_ = 0;  // a check that was not committed belongs to the other sequence
+    if (vraw_) make_vhist();
+    // a sequence's decode graph is recorded when it first becomes active (its check graphs at its first check of
+    // each size, run_fast_verify)
+    if (use_graph_ && graphed && graphs_.empty()) build_graph();
 }
 
 int FastEngine::cpu_expert_layers() const { return (int) std::count(cpu_layer_.begin(), cpu_layer_.end(), true); }

@@ -81,8 +81,11 @@ extern "C" {
 
 const char * ink_error() { return g_error.c_str(); }
 
-void * ink_open(const char * path, int n_ctx, int prompt_chunk, int kv_bits) {
+// n_seq: parallel sequences (the server's --parallel slots), n_ctx tokens each; ink_select_seq picks the one the other
+// calls work on. Not with tensor parallel, nor with the DSpark / DFlash2 drafters (their state is a single sequence's).
+void * ink_open_seq(const char * path, int n_ctx, int prompt_chunk, int kv_bits, int n_seq) {
     try {
+        if (n_seq < 1) throw std::runtime_error("n_seq must be at least 1");
         auto h = std::make_unique<Handle>();
         h->file = std::make_unique<ink::GgufFile>(path);
         // ARCANGEL_TP=2 (experimental): the model split across two cards. ARCANGEL_TP_DEVS=a,b (default:
@@ -100,6 +103,7 @@ void * ink_open(const char * path, int n_ctx, int prompt_chunk, int kv_bits) {
             }
             return ink::tp_pick_devices();
         };
+        if (tp_on && n_seq > 1) throw std::runtime_error("parallel sequences are not supported with tensor parallel (ARCANGEL_TP)");
         if (h->file->find("general.architecture") && h->file->get("general.architecture").s == "qwen4exp") {
             h->file.reset();  // the Qwen4 model maps both shards itself
             if (tp_on) {
@@ -108,7 +112,8 @@ void * ink_open(const char * path, int n_ctx, int prompt_chunk, int kv_bits) {
             }
             h->q = ink::make_queue();
             h->q4m = std::make_unique<ink::qwen4::Model>(h->q, path);
-            h->q4 = std::make_unique<ink::qwen4::Engine>(h->q, *h->q4m, n_ctx, prompt_chunk, kv_bits == 8 || kv_bits == 4 ? kv_bits : 16);
+            h->q4 = std::make_unique<ink::qwen4::Engine>(h->q, *h->q4m, n_ctx, prompt_chunk, kv_bits == 8 || kv_bits == 4 ? kv_bits : 16,
+                                                         ink::qwen4::TpOpts{}, n_seq);
             return h.release();
         }
         if (tp_on) {
@@ -121,7 +126,7 @@ void * ink_open(const char * path, int n_ctx, int prompt_chunk, int kv_bits) {
         h->q = ink::make_queue();
         h->own_model = std::make_unique<ink::Model>(h->q, *h->file, true);
         if (prompt_chunk > 0) {
-            h->own_eng = std::make_unique<ink::FastEngine>(h->q, *h->own_model, n_ctx, true, prompt_chunk, kv_bits);
+            h->own_eng = std::make_unique<ink::FastEngine>(h->q, *h->own_model, n_ctx, true, prompt_chunk, kv_bits, n_seq);
         } else {
             // auto: the largest prompt chunk whose buffers fit the free VRAM (bigger chunks read the prompt faster)
             // auto: the prompt chunk whose memory plan reads prompts fastest within the free VRAM (FastEngine::plan_memory)
@@ -130,10 +135,10 @@ void * ink_open(const char * path, int n_ctx, int prompt_chunk, int kv_bits) {
             int best = cs.back();
             double score = -1.0;
             for (int c : cs) {
-                const double sc = ink::FastEngine::prompt_score(ink::FastEngine::plan_memory(*h->own_model, n_ctx, c, kv_bits, fr), c);
+                const double sc = ink::FastEngine::prompt_score(ink::FastEngine::plan_memory(*h->own_model, n_ctx, c, kv_bits, fr, n_seq), c);
                 if (sc > score) score = sc, best = c;
             }
-            h->own_eng = std::make_unique<ink::FastEngine>(h->q, *h->own_model, n_ctx, true, best, kv_bits);
+            h->own_eng = std::make_unique<ink::FastEngine>(h->q, *h->own_model, n_ctx, true, best, kv_bits, n_seq);
         }
         h->model = h->own_model.get();
         h->eng = h->own_eng.get();
@@ -144,7 +149,26 @@ void * ink_open(const char * path, int n_ctx, int prompt_chunk, int kv_bits) {
     }
 }
 
+void * ink_open(const char * path, int n_ctx, int prompt_chunk, int kv_bits) { return ink_open_seq(path, n_ctx, prompt_chunk, kv_bits, 1); }
+
 void ink_close(void * hp) { delete (Handle *) hp; }
+
+int ink_n_seq(void * hp) {
+    Handle * h = (Handle *) hp;
+    return h->q4 ? h->q4->n_seq() : h->tp ? 1 : h->eng->n_seq();
+}
+
+// make sequence s the one every other call works on (its tokens, caches and snapshots' target)
+int ink_select_seq(void * hp, int s) {
+    return guarded([&] {
+        Handle * h = (Handle *) hp;
+        if (h->q4) h->q4->select_seq(s);
+        else if (h->tp) {
+            if (s != 0) throw std::runtime_error("one sequence only with tensor parallel");
+        } else h->eng->select_seq(s);
+        return 0;
+    });
+}
 
 int ink_n_vocab(void * hp) {
     Handle * h = (Handle *) hp;
@@ -247,6 +271,7 @@ int ink_dspark_open(void * hp, const char * path) {
         auto * h = (Handle *) hp;
         if (h->q4) throw std::runtime_error("DSpark is an Inkling drafter (Qwen4 drafts with its MTP block)");
         if (h->tp) throw std::runtime_error("DSpark is not supported with tensor parallel (copy drafting and DFlash2 are)");
+        if (h->eng->n_seq() > 1) throw std::runtime_error("DSpark is not supported with parallel sequences (copy drafting is)");
         h->dspark_file = std::make_unique<ink::GgufFile>(path);
         h->dspark_model = std::make_unique<ink::DsparkModel>(h->q, *h->dspark_file, *h->model);
         h->dspark = std::make_unique<ink::DsparkEngine>(h->q, *h->model, *h->dspark_model,
@@ -364,6 +389,7 @@ int ink_dflash2_open(void * hp, const char * dir) {
         auto * h = (Handle *) hp;
         if (h->q4) throw std::runtime_error("DFlash2 is an Inkling drafter (Qwen4 drafts with its MTP block)");
         if (h->dspark) throw std::runtime_error("DFlash2 and DSpark cannot both be open");
+        if (!h->tp && h->eng->n_seq() > 1) throw std::runtime_error("DFlash2 is not supported with parallel sequences (copy drafting is)");
         try {
             h->dflash2_model = std::make_unique<ink::Dflash2Model>(h->q, dir, *h->model);
             h->dflash2 = std::make_unique<ink::Dflash2Engine>(h->q, *h->model, *h->dflash2_model);

@@ -13,6 +13,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -117,6 +118,12 @@ public:
     // False once the engine is permanently broken and every later call throws (nothing a retry heals): a
     // single engine is always alive; TpPair turns false when one of its shards dies (src/qwen4_tp.h).
     virtual bool alive() const { return true; }
+    // Parallel sequences (the server's --parallel slots): independent conversation states sharing the weights, the
+    // scratch and the hot-expert cache. select_seq(s) makes s the sequence every other call works on.
+    virtual int n_seq() const { return 1; }
+    virtual void select_seq(int s) {
+        if (s != 0) throw std::runtime_error("qwen4: one sequence only here");
+    }
 };
 
 // Tensor parallel options of one shard's engine
@@ -132,7 +139,10 @@ class Engine : public Runner {
 public:
     // chunk: tokens a prompt chunk (0: Q4_CHUNK or 1024)
     // kv_bits: K/V cache 16 (f16), 8 or 4 (Q4_KV overrides)
-    Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk = 0, int kv_bits = 16, const TpOpts & tp = {});
+    // n_seq: independent sequences of n_ctx tokens each (select_seq); sequence 0 is active at first
+    Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk = 0, int kv_bits = 16, const TpOpts & tp = {}, int n_seq = 1);
+    int n_seq() const override { return n_seq_; }
+    void select_seq(int s) override;
     int kv_bits() const { return kv_bits_; }
     // tensor parallel: the link to the other shard's engine (set before the first pass; every pass then exchanges
     // the attention / DeltaNet and the MoE outputs with it, twice a layer)
@@ -388,6 +398,22 @@ private:
     void fused_moe(int il, int T, int pos0, FGraph * rec, const std::function<void(const char *)> & MK);
     void drain_fills();  // every pending fill done (before the host reads or changes the cache)
     std::vector<float> logits_host_;
+
+    // parallel sequences: the active one's state lives in the members above (conv_, ssm_, kc_, vc_, kraw_, kpl_,
+    // ple_hist_, pending_h_, toks_, ...); every other sequence's is parked here and swapped in by select_seq
+    struct SeqState {
+        std::vector<float *> conv, ssm, kraw, kpl;
+        std::vector<uint8_t *> kc, vc;
+        float * ple_hist = nullptr, * pending_h = nullptr, * catch_rows = nullptr;
+        std::vector<int32_t> toks;
+        int catch_n = 0;
+        bool sel_on = false;
+        std::map<int, std::shared_ptr<FGraph>> fgraphs;
+    };
+    void swap_seq(SeqState & st);
+    std::vector<SeqState> seqs_;
+    int n_seq_ = 1, cur_seq_ = 0;
+    float * catch_rows_ = nullptr;  // the active sequence's copy of the verify rows a commit left for draft()
 };
 
 }  // namespace ink::qwen4

@@ -6,6 +6,10 @@ cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Releas
 cmake --build build
 ```
 
+The GPU code is compiled per kernel (`INK_DEVICE_SPLIT=per_kernel`) by up to 8 `ocloc` processes at once
+(`INK_LINK_JOBS`, at most a few GB of RAM): the library's device link takes ~3 minutes instead of ~27 one module at a
+time (24 threads; same load time and speed on an Arc Pro B50). `-DINK_LINK_JOBS=1 -DINK_DEVICE_SPLIT=` goes back.
+
 `INK_AOT_TARGETS` is `bmg_g21` (B570, B580, Pro B50, Pro B60), `bmg_g31` (Pro B70), `lnl_m` (Arc 130V and 140V), or
 a comma-separated list. Stop the server before benchmarking: the GPU is usually the desktop's too.
 

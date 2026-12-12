@@ -2195,10 +2195,7 @@ void FastEngine::ensure_vraw() {
     const Hparams & h = hp_;
     vraw_ = dev<float>((size_t) h.n_slot() * VMAX * h.conv_channels());
     vlogits_ = dev<float>((size_t) VMAX * h.n_vocab);
-    vhist_ = sycl::malloc_device<float *>((size_t) h.n_slot(), q_);
-    allocs_.push_back(vhist_);
-    std::vector<float *> hp(hist_.begin(), hist_.end());
-    q_.memcpy(vhist_, hp.data(), hp.size() * sizeof(float *)).wait();
+    make_vhist();
 }
 
 void FastEngine::init_verify() {

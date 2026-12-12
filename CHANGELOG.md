@@ -37,6 +37,14 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   stashed conversations. `ARCANGEL_METRICS_PORT` (`--metrics-port`) adds a listener that serves only `/metrics` and
   `/health`, for a Prometheus on another machine while the API, which has no authentication, stays on localhost.
   No new dependency. See docs/usage.md, Monitoring.
+- **Builds ~6x faster:** the GPU code is compiled per kernel by up to 8 `ocloc` processes at once (`INK_DEVICE_SPLIT`,
+  `INK_LINK_JOBS`): the engine's compile step 1,680 -> 258 s on 24 threads, same load time and speed.
+- **Several requests at once (EXPERIMENTAL):** `--parallel N` / `ARCANGEL_PARALLEL=N`, like llama.cpp's
+  `--parallel`: N slots of `n_ctx / N` tokens, each with its own sequence in the engine (Inkling and Qwen4: K/V
+  caches, sliding-window / DeltaNet state, convolution histories, recorded graphs), sharing the weights and the
+  hot-expert cache. Requests take the slot holding most of their prompt and take turns at the GPU a decode step,
+  check or prompt slice at a time, so clients no longer wait for each other or evict each other's conversation.
+  Not batched across slots (the speed is shared); without DSpark / DFlash2 and tensor parallel.
 - **Qwen4-35B-A3B Q4: prompt reading +29-34%** (B580, server): 1,045 / 1,075 / 1,074 -> 1,348 / 1,424 / 1,436 tok/s
   at 4k / 30k / 90k. The next layer's experts now stream in without a copy queue waiting on the compute queue (that
   wait slowed the next kernel ~6 ms a layer); 4096-token prompt chunks when the lent cache slots hold them (half the

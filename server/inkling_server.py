@@ -10,6 +10,7 @@ request that extends it only processes the new tokens. When a request diverges f
 at the end of the last prompt and continues from there.
 """
 import argparse
+import contextlib
 import subprocess
 import ctypes
 import hashlib
@@ -63,14 +64,41 @@ T_STOP = "<|content_model_end_sampling|>"
 # --------------------------------------------------------------------------------------------------
 # engine
 
-class Engine:
-    SNAP_PROMPT, SNAP_ZERO = 0, 9
+class Slot:
+    """One parallel sequence of the engine (--parallel): what it holds and its own logits buffer."""
+    SNAP_BASE = 1 << 30  # prompt snapshot ids of slots > 0 (slot 0 keeps id 0; stashes count up from 10)
 
-    def __init__(self, lib_path, model, n_ctx, chunk, kv_bits=8, stash_ram_gb=None, dspark_path=None, dflash2_dir=None):
+    def __init__(self, i, n_vocab):
+        self.id = i
+        self.tokens = []    # what this sequence has processed, in order
+        self.prompt_len = 0
+        self.snap = 0 if i == 0 else self.SNAP_BASE + i  # the snapshot taken at the end of its last prompt
+        self.logits = np.zeros(n_vocab, dtype=np.float32)
+        self.lp = self.logits.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+
+
+class Engine:
+    SNAP_ZERO = 9
+
+    # the active slot's state (use() switches slots)
+    tokens = property(lambda self: self.cur.tokens, lambda self, v: setattr(self.cur, "tokens", v))
+    prompt_len = property(lambda self: self.cur.prompt_len, lambda self, v: setattr(self.cur, "prompt_len", v))
+    logits = property(lambda self: self.cur.logits)
+    lp = property(lambda self: self.cur.lp)
+    SNAP_PROMPT = property(lambda self: self.cur.snap)
+
+    def __init__(self, lib_path, model, n_ctx, chunk, kv_bits=8, stash_ram_gb=None, dspark_path=None, dflash2_dir=None,
+                 n_seq=1):
         self.lib = ctypes.CDLL(str(lib_path))
         L = self.lib
         L.ink_open.restype = ctypes.c_void_p
         L.ink_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        if n_seq > 1:
+            if not hasattr(L, "ink_open_seq"):
+                raise RuntimeError("libinkling.so does not support --parallel (rebuild it)")
+            L.ink_open_seq.restype = ctypes.c_void_p
+            L.ink_open_seq.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+            L.ink_select_seq.argtypes = [ctypes.c_void_p, ctypes.c_int]
         L.ink_error.restype = ctypes.c_char_p
         L.ink_n_vocab.argtypes = [ctypes.c_void_p]
         f32p = ctypes.POINTER(ctypes.c_float)
@@ -103,12 +131,15 @@ class Engine:
         L.ink_drop.argtypes = [ctypes.c_void_p, ctypes.c_int]
         if dflash2_dir:  # the drafter's needs while the engine plans (265 MiB of weights, 91 MiB of state, ~57 MiB of the
             os.environ["INK_RESERVE_MB"] = "420"  # engine's tap buffers); the safety margin is the engine's (vram_margin_bytes)
-        self.h = L.ink_open(model.encode(), n_ctx, chunk, kv_bits)
+        self.h = L.ink_open_seq(model.encode(), n_ctx, chunk, kv_bits, n_seq) if n_seq > 1 else L.ink_open(model.encode(), n_ctx, chunk, kv_bits)
         os.environ.pop("INK_RESERVE_MB", None)
         if not self.h:
             raise RuntimeError("engine: " + L.ink_error().decode())
-        self.n_ctx = n_ctx
+        self.n_ctx = n_ctx  # per slot
         self.n_vocab = L.ink_n_vocab(self.h)
+        self.n_seq = n_seq
+        self.slots = [Slot(i, self.n_vocab) for i in range(n_seq)]
+        self.cur = self.slots[0]
         # 0: Inkling 2 Mini, 1: Qwen4 (its own engine: MTP drafts, host sampling, no conversation stashes)
         self.arch = 0
         if hasattr(L, "ink_arch"):
@@ -132,8 +163,6 @@ class Engine:
         if hasattr(L, "ink_max_check"):
             L.ink_max_check.argtypes = [ctypes.c_void_p]
             self.max_check = L.ink_max_check(self.h)
-        self.logits = np.zeros(self.n_vocab, dtype=np.float32)
-        self.lp = self.logits.ctypes.data_as(f32p)
         self._vlogits = None
         self._dlogits = None
         self.has_dspark = False
@@ -155,7 +184,6 @@ class Engine:
                 print(f"DFlash2 drafter: {mib} MiB ({dflash2_dir})", flush=True)
                 self.has_dflash2 = True
                 self._d2tok = (ctypes.c_int32 * 7)()
-        self.tokens = []  # what the engine has processed, in order
         # host RAM per stashed prompt token: 8 full-attention slots x K and V x 8 heads x 128 dims (+1 slot if dspark),
         # plus the f16 scale per 32 values (the sliding-window slots add a fixed ~10-20 MB per stash)
         n_full_stash = 8 + (1 if self.has_dspark else 0)
@@ -183,6 +211,12 @@ class Engine:
             return self.lib.ink_alive(self.h) <= 0
         except Exception:
             return False
+
+    def use(self, i):
+        """Make slot i the sequence the engine calls work on."""
+        if self.cur.id != i:
+            self.check(self.lib.ink_select_seq(self.h, i))
+            self.cur = self.slots[i]
 
     def prefill(self, toks, pos0):
         arr = (ctypes.c_int32 * len(toks))(*toks)
@@ -296,8 +330,35 @@ class Engine:
             old, _ = self.stash.pop(0)
             self.lib.ink_drop(self.h, old)
 
-    def load_prompt(self, toks):
-        """Bring the engine to the state after `toks`, reusing what it holds. Returns tokens processed."""
+    def load_prompt(self, toks, turn=None, slice_n=0, gone=None):
+        """Bring the engine to the state after `toks`, reusing what it holds. Returns tokens processed (None: gone()
+        said the client left between two slices).
+
+        With `turn` (a context manager factory: hold the engine for this slot, for n prompt tokens) the prompt is read in slices of
+        `slice_n` tokens, each in its own turn, so the other slots keep generating meanwhile."""
+        if turn is None:
+            return self._load_prompt(toks)
+        with turn():
+            start = start0 = self._load_prompt(toks, plan_only=True)
+            if start < self.prompt_len:
+                # the prompt snapshot lies past where reading restarts: the slices overwrite its K/V, so it goes now
+                self.lib.ink_drop(self.h, self.SNAP_PROMPT)
+                self.prompt_len = 0
+        while True:
+            end = len(toks) if slice_n <= 0 else min(len(toks), start + slice_n)
+            with turn(end - start):  # the slice's size: long ones share the GPU with the other slots' answers
+                if end > start:
+                    self.prefill(toks[start:end], start)
+                self.tokens = list(toks[:end])
+                if end == len(toks):
+                    self.prompt_len = len(toks)
+                    self.check(self.lib.ink_save(self.h, self.SNAP_PROMPT, len(toks)))
+                    return len(toks) - start0
+            start = end
+            if gone is not None and gone():
+                return None
+
+    def _load_prompt(self, toks, plan_only=False):
         if len(toks) >= self.n_ctx:
             raise ValueError(f"prompt of {len(toks)} tokens does not fit the {self.n_ctx}-token context")
         lcp = self.lcp(self.tokens, toks)
@@ -331,6 +392,9 @@ class Engine:
             else:
                 self.check(self.lib.ink_restore(self.h, self.SNAP_ZERO))
                 start = 0
+        if plan_only:  # the caller reads toks[start:] (the engine holds toks[:start])
+            self.tokens = list(toks[:start])
+            return start
         self.prefill(toks[start:], start)
         self.tokens = list(toks)
         self.prompt_len = len(toks)
@@ -939,9 +1003,61 @@ class Metrics:
 # --------------------------------------------------------------------------------------------------
 # HTTP
 
+class Turns:
+    """The engine, held by one request at a time for one piece of work. Two kinds of work queue for it: "gen"
+    (decode steps, checks, short prompts) and "prompt" (slices of long prompts). Within a kind, first come first
+    served, so requests that keep coming back take turns; between kinds, while both are active, the one that has had
+    less GPU time goes next: a long prompt and the answers being written meanwhile each get about half.
+
+    A request writing an answer comes back for its next step a moment after its last one, so the queue alone does not
+    show it: a kind that released the engine within GRACE seconds still counts, and the engine waits for it when it is
+    behind. A kind away for IDLE seconds has stopped: the time accounts start over."""
+
+    KINDS = ("gen", "prompt")
+    GRACE, IDLE = 0.05, 1.0
+
+    def __init__(self):
+        self.cv = threading.Condition()
+        self.queue = {k: [] for k in self.KINDS}
+        self.used = {k: 0.0 for k in self.KINDS}  # seconds held while both kinds were active
+        self.last = {k: float("-inf") for k in self.KINDS}  # when each kind last released the engine
+        self.busy = None  # (kind, start) of the work running
+
+    def _next(self, now):
+        waiting = [k for k in self.KINDS if self.queue[k]]
+        if not waiting:
+            return None
+        if any(not self.queue[k] and now - self.last[k] > self.IDLE for k in self.KINDS):
+            self.used = {k: 0.0 for k in self.KINDS}
+        pick = min(waiting, key=lambda k: self.used[k])
+        for k in self.KINDS:  # a kind between two of its steps, behind on time: keep the engine for it
+            if k not in waiting and now - self.last[k] < self.GRACE and self.used[k] < self.used[pick]:
+                return None
+        return self.queue[pick][0]
+
+    def acquire(self, kind="gen"):
+        me = object()
+        with self.cv:
+            self.queue[kind].append(me)
+            while self.busy is not None or self._next(time.monotonic()) is not me:
+                self.cv.wait(self.GRACE)
+            self.queue[kind].pop(0)
+            self.busy = (kind, time.monotonic())
+
+    def release(self):
+        with self.cv:
+            kind, t0 = self.busy
+            now = time.monotonic()
+            self.used[kind] += now - t0
+            self.last[kind] = now
+            self.busy = None
+            self.cv.notify_all()
+
+
 class Server:
     qwen4 = False  # set by __init__ for a Qwen4 GGUF (tests build a Server without it)
     metrics = None  # set by __init__ (tests build a Server without it)
+    parallel = 1
 
     def __init__(self, args):
         self.args = args
@@ -981,13 +1097,29 @@ class Server:
                 print("speculative decoding: DSpark is not used with expert offloading", flush=True)
             dspark_path = None
             args.spec_dspark = None
+        # --parallel N: N slots, each its own sequence of n_ctx / N tokens in the engine (K/V caches, histories); requests
+        # run at the same time, taking turns at the engine one decode step / check / prompt slice at a time
+        self.parallel = par = max(1, int(getattr(args, "parallel", 1) or 1))
+        n_ctx = args.n_ctx
+        if par > 1:
+            if os.environ.get("ARCANGEL_TP", "") not in ("", "0", "1"):
+                raise ValueError("--parallel is not supported with tensor parallel (ARCANGEL_TP)")
+            if dspark_path or dflash2_dir:
+                print("parallel slots: the DSpark / DFlash2 drafters hold one sequence, not used with --parallel "
+                      "(copy drafting is)", flush=True)
+                dspark_path = dflash2_dir = None
+                args.spec_dspark = args.spec_dflash2 = None
+            n_ctx = args.n_ctx // par // 256 * 256
+            if n_ctx < 1024:
+                raise ValueError(f"--n-ctx {args.n_ctx} over --parallel {par} leaves {n_ctx} tokens a slot")
         t0 = time.time()
-        self.eng = Engine(lib, args.model, args.n_ctx, args.chunk, args.kv_bits, args.stash_ram_gb, dspark_path=dspark_path,
-                          dflash2_dir=dflash2_dir)
+        self.eng = Engine(lib, args.model, n_ctx, args.chunk, args.kv_bits, args.stash_ram_gb, dspark_path=dspark_path,
+                          dflash2_dir=dflash2_dir, n_seq=par)
         self.version = version_string()
         tp = os.environ.get("ARCANGEL_TP", "")
         tp_note = f", tensor parallel over devices {os.environ.get('ARCANGEL_TP_DEVS') or 'auto'} (EXPERIMENTAL)" if tp not in ("", "0", "1") else ""
-        print(f"ArcAngel {self.version}: engine ready in {time.time() - t0:.1f} s: context {args.n_ctx}, {args.kv_bits}-bit KV cache, prompt chunk {self.eng.chunk}, vocab {self.eng.n_vocab}{tp_note}", flush=True)
+        ctx_note = f"{par} slots of {n_ctx} tokens" if par > 1 else f"context {n_ctx}"
+        print(f"ArcAngel {self.version}: engine ready in {time.time() - t0:.1f} s: {ctx_note}, {args.kv_bits}-bit KV cache, prompt chunk {self.eng.chunk}, vocab {self.eng.n_vocab}{tp_note}", flush=True)
         self.model_info = {
             "id": args.name,
             "object": "model",
@@ -999,9 +1131,15 @@ class Server:
             "context_length": self.eng.n_ctx,
             "meta": {"n_ctx": self.eng.n_ctx, "n_vocab": self.eng.n_vocab},
         }
-        self.lock = threading.Lock()
+        self.turns = Turns()
+        self.slot_cv = threading.Condition()
+        self.slot_busy = [False] * par
+        self.slot_used = [0.0] * par  # when each slot last finished (the least recently used goes first)
+        # prompt tokens a turn reads while other slots wait (0: whole prompts, the default with one slot)
+        self.prompt_slice = 0 if par == 1 else int(getattr(args, "prompt_slice", 0) or 0) or self.eng.chunk
+        self.stats_lock = threading.Lock()
         self.rng = np.random.default_rng()
-        # running totals for GET /stats (the Omarchy panel's speed line); written only under self.lock
+        # running totals for GET /stats (the Omarchy panel's speed line); written under self.stats_lock
         self.stats = {"started": int(time.time()), "requests": 0, "prompt_tokens": 0, "completion_tokens": 0,
                       "gen_s": 0.0, "last": None, "last_at": None}
         self.metrics = Metrics()
@@ -1015,7 +1153,56 @@ class Server:
                   flush=True)
             os._exit(70)
 
+    def acquire_slot(self, toks):
+        """A free slot for a prompt (waits while every slot is busy): the one whose conversation it continues (it shares
+        at least half of what the slot holds), else an empty one, else the least recently used. A prefix shared by
+        chance (the chat template's first tokens, a common system prompt) does not count: taking that slot would
+        evict its conversation while another slot is free."""
+        if not hasattr(self, "slot_cv"):  # tests: a Server without slots
+            return 0
+        with self.slot_cv:
+            while all(self.slot_busy):
+                self.slot_cv.wait()
+            free = [i for i, b in enumerate(self.slot_busy) if not b]
+            held = {i: self.eng.slots[i].tokens for i in free}
+            shared = {i: Engine.lcp(held[i], toks) for i in free}
+            cont = [i for i in free if held[i] and shared[i] * 2 >= len(held[i])]
+            empty = [i for i in free if not held[i]]
+            if cont:
+                best = max(cont, key=lambda i: shared[i])
+            elif empty:
+                best = empty[0]
+            else:
+                best = min(free, key=lambda i: self.slot_used[i])
+            self.slot_busy[best] = True
+            return best
+
+    def release_slot(self, i):
+        if not hasattr(self, "slot_cv"):
+            return
+        with self.slot_cv:
+            self.slot_busy[i] = False
+            self.slot_used[i] = time.time()
+            self.slot_cv.notify_all()
+
+    @contextlib.contextmanager
+    def turn(self, slot, kind="gen"):
+        """Hold the engine, switched to `slot`, for one piece of work (kind: see Turns)."""
+        if not hasattr(self, "turns"):  # tests: one mock engine, no slots
+            yield
+            return
+        self.turns.acquire(kind)
+        try:
+            self.eng.use(slot)
+            yield
+        finally:
+            self.turns.release()
+
+    def busy(self):
+        return any(getattr(self, "slot_busy", [False]))
+
     def render(self, body):
+        """The prompt text, and (Qwen4) whether the model thinks first."""
         kw = dict(body.get("chat_template_kwargs") or {})
         effort = body.get("reasoning_effort") or kw.get("reasoning_effort") or self.args.reasoning_effort
         tools = body.get("tools") or None
@@ -1026,43 +1213,65 @@ class Server:
                 effort = {"none": "off", "minimal": "off", "medium": "high"}.get(effort, "low")
             if kw.get("enable_thinking") is False:
                 effort = "off"
-            self._q4_thinking = effort != "off"
             return self.tmpl.render(messages=normalise_messages(body.get("messages", [])), tools=tools,
-                                    reasoning_effort=effort, add_generation_prompt=True)
+                                    reasoning_effort=effort, add_generation_prompt=True), effort != "off"
         prompt = self.tmpl.render(messages=normalise_messages(body.get("messages", [])), tools=tools,
                                   reasoning_effort=effort, add_generation_prompt=True)
-        return prompt
+        return prompt, True
 
     def generate(self, body, emit, gone=None, arrived=None):
         """Run one chat completion; emit(kind, value) for streaming. Returns the final result dict.
         gone(): True when the client has disconnected (checked every 16 tokens; generation stops).
-        arrived: time.time() when the request came in (before waiting for the engine), for the metrics."""
+        arrived: time.time() when the request came in (before waiting for a slot), for the metrics."""
         arrived = time.time() if arrived is None else arrived
-        prompt = self.render(body)
+        prompt, thinking = self.render(body)
         toks = self.tok.encode(prompt, add_special_tokens=False).ids
+        mx = self.metrics
+        if mx is not None:
+            mx.queue_enter()
+        try:
+            slot = self.acquire_slot(toks)
+        finally:
+            if mx is not None:
+                mx.queue_leave(time.time() - arrived)
+        try:
+            return self._generate(body, emit, gone, toks, thinking, slot, arrived)
+        finally:
+            self.release_slot(slot)
+
+    def _generate(self, body, emit, gone, toks, thinking, slot, arrived):
+        eng = self.eng
+        # a prompt slice of n tokens: "prompt" work when it is long (short reads go with the answers being written)
+        turn = lambda n=0: self.turn(slot, "prompt" if n >= 512 else "gen")
         max_new = int(body.get("max_completion_tokens") or body.get("max_tokens") or self.args.max_tokens)
-        max_new = max(1, min(max_new, self.eng.n_ctx - len(toks) - 1))
+        max_new = max(1, min(max_new, eng.n_ctx - len(toks) - 1))
         temp = float(body.get("temperature", self.args.temperature))
         top_p = float(body.get("top_p", 1.0))
         top_k = int(body.get("top_k", 0) or 0)
         rng = np.random.default_rng(body["seed"]) if body.get("seed") is not None else self.rng
-        parser = Qwen4Parser(self.tok, getattr(self, "_q4_thinking", True)) if self.qwen4 else OutputParser(self.tok, self.ids)
+        parser = Qwen4Parser(self.tok, thinking) if self.qwen4 else OutputParser(self.tok, self.ids)
         t0 = time.time()
-        processed = self.eng.load_prompt(toks)
+        if self.parallel > 1:  # read in slices, the other slots' requests going on between them
+            processed = eng.load_prompt(toks, turn=turn, slice_n=self.prompt_slice, gone=gone)
+            if processed is None:
+                return {"finish": "cancelled", "tool_calls": [], "timing": {}}
+        else:
+            with turn():
+                processed = eng.load_prompt(toks)
         t1 = time.time()
         pos = len(toks)
         stop_id = self.ids[T_STOP]
         eos_id = self.eos_id
         spec_copy = bool(getattr(self.args, "spec_copy", False))
-        spec_dspark = bool(getattr(self.args, "spec_dspark", None)) or bool(getattr(self.eng, "has_dspark", False))
-        spec_dflash2 = bool(getattr(self.eng, "has_dflash2", False))
-        spec_mtp = bool(getattr(self.eng, "has_mtp", False)) and os.environ.get("ARCANGEL_MTP", "1") != "0"
+        spec_dspark = bool(getattr(self.args, "spec_dspark", None)) or bool(getattr(eng, "has_dspark", False))
+        spec_dflash2 = bool(getattr(eng, "has_dflash2", False))
+        spec_mtp = bool(getattr(eng, "has_mtp", False)) and os.environ.get("ARCANGEL_MTP", "1") != "0"
         draft_k = int(getattr(self.args, "spec_draft_k", 3))
         mtp_k = int(os.environ.get("ARCANGEL_MTP_K", "1"))
         copy_k = 7 if spec_dflash2 else draft_k  # with DFlash2 the copy matches get a full check of 8
         # a copy run that was kept whole earns a long draft next (a check of up to 16 tokens), a poor one goes back to
         # copy_k (an edited file copies long stretches; elsewhere matches end soon and a long check costs more)
-        copy_long = min(15, getattr(self.eng, "max_check", 8) - 1)
+        copy_long = min(15, getattr(eng, "max_check", 8) - 1)
         copy_cur = copy_k
         min_match = int(getattr(self.args, "spec_min_match", 8))
         drafter = PromptLookupDrafter(toks, min_match=min_match) if spec_copy else None
@@ -1070,10 +1279,11 @@ class Server:
         last_gone_check = 0
         n_gen, finish = 0, "length"
         gen = []
-        next_tok = sample(self.eng.logits, temp, top_p, top_k, rng)
+        with turn():  # the slot's logits after its prompt
+            next_tok = sample(eng.logits, temp, top_p, top_k, rng)
         t_first = time.time()
         # sampling on the GPU (temperature only): only token ids cross to the host
-        gpu = temp > 0 and not (0 < top_p < 1) and top_k <= 0 and getattr(self.eng, "gpu_sample", False) and not spec_dspark
+        gpu = temp > 0 and not (0 < top_p < 1) and top_k <= 0 and getattr(eng, "gpu_sample", False) and not spec_dspark
         _prof = {"copy": 0.0, "mtp": 0.0, "verify": 0.0, "commit": 0.0}
         while n_gen < max_new:
             t = next_tok
@@ -1085,113 +1295,108 @@ class Server:
             parser.feed(t)
             for kind, val in parser.take():
                 emit(kind, val)
-            if pos + 1 >= self.eng.n_ctx or n_gen >= max_new:
+            if pos + 1 >= eng.n_ctx or n_gen >= max_new:
                 break
             if gone is not None and n_gen - last_gone_check >= 16:
                 last_gone_check = n_gen
                 if gone():
                     finish = "cancelled"
                     break
-            draft = []
-            draft_q = None
-            copy_draft = False
-            _p0 = time.perf_counter()
-            if drafter is not None:
-                drafter.append(t)
-                max_draft = min(copy_cur, self.eng.n_ctx - pos - 2, max_new - n_gen - 1)
-                draft = drafter.propose(max_draft)
-                copy_draft = bool(draft)
-            _p1 = time.perf_counter()
-            _prof["copy"] += _p1 - _p0
-            if not draft and spec_mtp:
-                max_draft = min(mtp_k, getattr(self.eng, "max_check", 4) - 1, self.eng.n_ctx - pos - 2, max_new - n_gen - 1)
-                if max_draft >= 1:
-                    draft = self.eng.mtp_draft(t, pos, max_draft)
-                _prof["mtp"] += time.perf_counter() - _p1
-            elif not draft and spec_dflash2:
-                max_draft = min(7, self.eng.n_ctx - pos - 2, max_new - n_gen - 1)
-                if max_draft >= 1:
-                    draft = self.eng.dflash2_draft(t, pos, max_draft)
-            elif not draft and spec_dspark:
-                max_draft = min(draft_k, 7, self.eng.n_ctx - pos - 2, max_new - n_gen - 1)
-                if max_draft >= 1:
+            # one turn at the engine: draft, then a decode step or a check; the accepted drafts are emitted after it
+            kept, stop_tok = [], None
+            with turn():
+                draft = []
+                draft_q = None
+                copy_draft = False
+                _p0 = time.perf_counter()
+                if drafter is not None:
+                    drafter.append(t)
+                    max_draft = min(copy_cur, eng.n_ctx - pos - 2, max_new - n_gen - 1)
+                    draft = drafter.propose(max_draft)
+                    copy_draft = bool(draft)
+                _p1 = time.perf_counter()
+                _prof["copy"] += _p1 - _p0
+                if not draft and spec_mtp:
+                    max_draft = min(mtp_k, getattr(eng, "max_check", 4) - 1, eng.n_ctx - pos - 2, max_new - n_gen - 1)
+                    if max_draft >= 1:
+                        draft = eng.mtp_draft(t, pos, max_draft)
+                    _prof["mtp"] += time.perf_counter() - _p1
+                elif not draft and spec_dflash2:
+                    max_draft = min(7, eng.n_ctx - pos - 2, max_new - n_gen - 1)
+                    if max_draft >= 1:
+                        draft = eng.dflash2_draft(t, pos, max_draft)
+                elif not draft and spec_dspark:
+                    max_draft = min(draft_k, 7, eng.n_ctx - pos - 2, max_new - n_gen - 1)
+                    if max_draft >= 1:
+                        if temp <= 0:
+                            draft = eng.dspark_draft_greedy(t, pos, max_draft)
+                        else:
+                            eng.dspark_backbone(t, pos, max_draft)
+                            draft_q = []
+                            prev = t
+                            for s_i in range(max_draft):
+                                dlogits = eng.dspark_markov_step(s_i, prev)
+                                idx_q, q_p = filtered_probs(dlogits, temp, top_p, top_k)
+                                prev = int(rng.choice(idx_q, p=q_p))
+                                draft.append(prev)
+                                draft_q.append((idx_q, q_p))
+                if not draft:
                     if temp <= 0:
-                        draft = self.eng.dspark_draft_greedy(t, pos, max_draft)
+                        next_tok = eng.step_argmax(t, pos)
+                    elif gpu:
+                        next_tok = eng.step_sample(t, pos, temp, int(rng.integers(1 << 63)))
                     else:
-                        self.eng.dspark_backbone(t, pos, max_draft)
-                        draft_q = []
-                        prev = t
-                        for s_i in range(max_draft):
-                            dlogits = self.eng.dspark_markov_step(s_i, prev)
-                            idx_q, q_p = filtered_probs(dlogits, temp, top_p, top_k)
-                            prev = int(rng.choice(idx_q, p=q_p))
-                            draft.append(prev)
-                            draft_q.append((idx_q, q_p))
-            if not draft:
-                if temp <= 0:
-                    next_tok = self.eng.step_argmax(t, pos)
-                elif gpu:
-                    next_tok = self.eng.step_sample(t, pos, temp, int(rng.integers(1 << 63)))
+                        eng.step(t, pos)
+                        next_tok = sample(eng.logits, temp, top_p, top_k, rng)
+                    eng.drafter_inject(1, pos)
+                    eng.tokens.append(t)
+                    pos += 1
                 else:
-                    self.eng.step(t, pos)
-                    next_tok = sample(self.eng.logits, temp, top_p, top_k, rng)
-                self.eng.drafter_inject(1, pos)
-                self.eng.tokens.append(t)
-                pos += 1
-            else:
-                batch = [t] + draft
-                if temp <= 0:
-                    _p2 = time.perf_counter()
-                    pred = self.eng.verify_argmax(batch, pos)
-                    _prof["verify"] += time.perf_counter() - _p2
-                    a, next_tok = verify_accept_greedy(draft, pred)
-                elif gpu:
-                    _p2 = time.perf_counter()
-                    a, next_tok = self.eng.verify_sample(batch, pos, temp, int(rng.integers(1 << 63)))
-                    _prof["verify"] += time.perf_counter() - _p2
-                else:
-                    vlogits = self.eng.verify(batch, pos)
-                    if spec_dspark:
-                        a, next_tok = verify_accept_spec_probabilistic(draft, draft_q, vlogits, temp, top_p, top_k, rng)
+                    batch = [t] + draft
+                    if temp <= 0:
+                        _p2 = time.perf_counter()
+                        pred = eng.verify_argmax(batch, pos)
+                        _prof["verify"] += time.perf_counter() - _p2
+                        a, next_tok = verify_accept_greedy(draft, pred)
+                    elif gpu:
+                        _p2 = time.perf_counter()
+                        a, next_tok = eng.verify_sample(batch, pos, temp, int(rng.integers(1 << 63)))
+                        _prof["verify"] += time.perf_counter() - _p2
                     else:
-                        a, next_tok = verify_accept_probabilistic(draft, vlogits, temp, top_p, top_k, rng)
-                spec_steps += 1
-                spec_drafted += len(draft)
-                spec_accepted += a
-                if copy_draft:
-                    copy_cur = copy_long if a == len(draft) else copy_k if 2 * a < len(draft) else copy_cur
-                stop_i = next((i for i, dt in enumerate(draft[:a]) if dt == stop_id or dt == eos_id), None)
-                if stop_i is not None:
-                    self.eng.commit(stop_i + 1)
-                    self.eng.drafter_inject(stop_i + 1, pos)
-                    self.eng.tokens.extend(batch[:stop_i + 1])
-                    pos += stop_i + 1
-                    for dt in draft[:stop_i]:
-                        n_gen += 1
-                        gen.append(dt)
-                        if drafter is not None:
-                            drafter.append(dt)
-                        parser.feed(dt)
-                        for kind, val in parser.take():
-                            emit(kind, val)
-                    n_gen += 1
-                    gen.append(draft[stop_i])
-                    finish = "stop"
-                    break
-                _p3 = time.perf_counter()
-                self.eng.commit(a + 1)
-                self.eng.drafter_inject(a + 1, pos)
-                _prof["commit"] += time.perf_counter() - _p3
-                self.eng.tokens.extend(batch[:a + 1])
-                pos += a + 1
-                for dt in draft[:a]:
-                    n_gen += 1
-                    gen.append(dt)
-                    if drafter is not None:
-                        drafter.append(dt)
-                    parser.feed(dt)
-                    for kind, val in parser.take():
-                        emit(kind, val)
+                        vlogits = eng.verify(batch, pos)
+                        if spec_dspark:
+                            a, next_tok = verify_accept_spec_probabilistic(draft, draft_q, vlogits, temp, top_p, top_k, rng)
+                        else:
+                            a, next_tok = verify_accept_probabilistic(draft, vlogits, temp, top_p, top_k, rng)
+                    spec_steps += 1
+                    spec_drafted += len(draft)
+                    spec_accepted += a
+                    if copy_draft:
+                        copy_cur = copy_long if a == len(draft) else copy_k if 2 * a < len(draft) else copy_cur
+                    stop_i = next((i for i, dt in enumerate(draft[:a]) if dt == stop_id or dt == eos_id), None)
+                    if stop_i is not None:  # an accepted draft ends the answer: keep up to it
+                        a = stop_i
+                        stop_tok = draft[stop_i]
+                    _p3 = time.perf_counter()
+                    eng.commit(a + 1)
+                    eng.drafter_inject(a + 1, pos)
+                    _prof["commit"] += time.perf_counter() - _p3
+                    eng.tokens.extend(batch[:a + 1])
+                    pos += a + 1
+                    kept = draft[:a]
+            for dt in kept:
+                n_gen += 1
+                gen.append(dt)
+                if drafter is not None:
+                    drafter.append(dt)
+                parser.feed(dt)
+                for kind, val in parser.take():
+                    emit(kind, val)
+            if stop_tok is not None:
+                n_gen += 1
+                gen.append(stop_tok)
+                finish = "stop"
+                break
         t2 = time.time()
         if os.environ.get("ARCANGEL_PROF"):  # developer aid: where the generation time went
             print("gen profile (s): " + ", ".join(f"{k} {v:.2f}" for k, v in _prof.items()) + f", total {t2 - t1:.2f}", flush=True)
@@ -1214,15 +1419,17 @@ class Server:
         spec_note = ""
         if spec_steps:
             spec_note = f", {spec_accepted} of {spec_drafted} drafted tokens kept in {spec_steps} checks"
-        print(f"request: prompt {len(toks)} ({processed} new, {t1 - t0:.2f} s), generated {n_gen} "
+        slot_note = f"slot {slot}: " if self.parallel > 1 else ""
+        print(f"request: {slot_note}prompt {len(toks)} ({processed} new, {t1 - t0:.2f} s), generated {n_gen} "
               f"at {timing['gen_tok_s']} tok/s{spec_note}, finish {finish}", flush=True)
-        st = self.stats
-        st["requests"] += 1
-        st["prompt_tokens"] += len(toks)
-        st["completion_tokens"] += n_gen
-        st["gen_s"] += t2 - t1
-        st["last"] = dict(timing, finish=finish)
-        st["last_at"] = int(t2)
+        with getattr(self, "stats_lock", contextlib.nullcontext()):
+            st = self.stats
+            st["requests"] += 1
+            st["prompt_tokens"] += len(toks)
+            st["completion_tokens"] += n_gen
+            st["gen_s"] += t2 - t1
+            st["last"] = dict(timing, finish=finish)
+            st["last_at"] = int(t2)
         if self.metrics is not None:
             self.metrics.request_done(timing, finish, arrived, t_first, t2)
         return {"finish": finish, "tool_calls": parser.tool_calls, "timing": timing}
@@ -1240,10 +1447,12 @@ def make_handler(server, metrics_only=False):
         return [
             (g + "build_info", "The running server: version and model name.", 1,
              {"version": server.version, "model": server.args.name}),
-            (g + "requests_running", "Chat completions generating now (0 or 1: one runs at a time).", int(server.lock.locked()), {}),
-            (g + "requests_waiting", "Chat completions waiting for the engine.", mx.waiting, {}),
-            (g + "context_size_tokens", "The engine's context length.", eng.n_ctx, {}),
-            (g + "context_used_tokens", "Tokens of the context the engine holds (the last conversation).", len(eng.tokens), {}),
+            (g + "requests_running", "Chat completions generating now (at most one a --parallel slot).",
+             sum(getattr(server, "slot_busy", None) or [0]), {}),
+            (g + "requests_waiting", "Chat completions waiting for a free slot.", mx.waiting, {}),
+            (g + "context_size_tokens", "The engine's context length (each slot's, with --parallel).", eng.n_ctx, {}),
+            (g + "context_used_tokens", "Tokens of context the engine holds (every slot's conversation).",
+             sum(len(sl.tokens) for sl in getattr(eng, "slots", None) or [eng]), {}),
             (g + "kv_cache_bits", "K/V cache precision.", server.args.kv_bits, {}),
             (g + "stashed_conversations", "Conversations stashed in host RAM for a later switch back.", len(getattr(eng, "stash", None) or []), {}),
             (g + "last_request_timestamp_seconds", "When the last chat completion finished (0: none yet).", mx.last_request_at or 0, {}),
@@ -1303,8 +1512,10 @@ def make_handler(server, metrics_only=False):
                 st = dict(server.stats)
                 st["gen_tok_s"] = round(st["completion_tokens"] / st["gen_s"], 2) if st["gen_s"] > 0 else None
                 st["gen_s"] = round(st["gen_s"], 3)
-                st.update(busy=server.lock.locked(), n_ctx=server.eng.n_ctx, ctx_used=len(server.eng.tokens),
-                          kv_bits=server.args.kv_bits, name=server.args.name, version=server.version)
+                slots = [{"id": sl.id, "busy": server.slot_busy[sl.id], "ctx_used": len(sl.tokens)} for sl in server.eng.slots]
+                st.update(busy=server.busy(), n_ctx=server.eng.n_ctx, ctx_used=max(x["ctx_used"] for x in slots),
+                          kv_bits=server.args.kv_bits, name=server.args.name, version=server.version, parallel=server.parallel,
+                          slots=slots)
                 return self._json(200, st)
             self._json(404, {"error": {"message": "not found"}})
 
@@ -1331,92 +1542,89 @@ def make_handler(server, metrics_only=False):
             stream = bool(body.get("stream"))
             arrived = time.time()
             res = None  # set once generate returns (it records its own metrics)
-            mx.queue_enter()
-            with server.lock:
-                mx.queue_leave(time.time() - arrived)
-                if stream:
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
-                    self.send_header("Cache-Control", "no-cache")
-                    self.send_header("Transfer-Encoding", "chunked")
-                    self.end_headers()
-                    n_tools = [0]
+            if stream:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                n_tools = [0]
 
-                    def send(obj):
-                        data = ("data: " + (obj if isinstance(obj, str) else json.dumps(obj)) + "\n\n").encode()
-                        self.wfile.write(f"{len(data):X}\r\n".encode() + data + b"\r\n")
-                        self.wfile.flush()
+                def send(obj):
+                    data = ("data: " + (obj if isinstance(obj, str) else json.dumps(obj)) + "\n\n").encode()
+                    self.wfile.write(f"{len(data):X}\r\n".encode() + data + b"\r\n")
+                    self.wfile.flush()
 
-                    def chunk(delta, finish=None, usage=None):
-                        c = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": server.args.name,
-                             "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
-                        if usage is not None:
-                            c["usage"] = usage
-                        send(c)
-
-                    def emit(kind, val):
-                        if kind == "content":
-                            chunk({"content": val})
-                        elif kind == "reasoning":
-                            chunk({"reasoning_content": val})
-                        elif kind == "tool":
-                            chunk({"tool_calls": [{"index": n_tools[0], **val}]})
-                            n_tools[0] += 1
-
-                    try:
-                        chunk({"role": "assistant", "content": ""})
-                        res = server.generate(body, emit, self.gone, arrived)
-                        if res["finish"] == "cancelled":
-                            print("client went away: generation stopped", flush=True)
-                            return
-                        t = res["timing"]
-                        usage = {"prompt_tokens": t["prompt_tokens"], "completion_tokens": t["completion_tokens"],
-                                 "total_tokens": t["prompt_tokens"] + t["completion_tokens"]}
-                        chunk({}, res["finish"], usage if (body.get("stream_options") or {}).get("include_usage") else None)
-                        send("[DONE]")
-                        self.wfile.write(b"0\r\n\r\n")
-                    except (BrokenPipeError, ConnectionResetError):
-                        print("client went away", flush=True)
-                        if res is None:
-                            mx.inc("requests_total", finish="cancelled")
-                    except Exception as e:  # report inside the stream
-                        print(f"error: {e}", flush=True)
-                        if res is None:
-                            mx.inc("requests_total", finish="error")
-                        try:
-                            send({"error": {"message": str(e)}})
-                            self.wfile.write(b"0\r\n\r\n")
-                        except Exception:
-                            pass
-                        server.exit_if_broken()
-                    return
-                parts = {"content": [], "reasoning": []}
+                def chunk(delta, finish=None, usage=None):
+                    c = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": server.args.name,
+                         "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+                    if usage is not None:
+                        c["usage"] = usage
+                    send(c)
 
                 def emit(kind, val):
-                    if kind in parts:
-                        parts[kind].append(val)
+                    if kind == "content":
+                        chunk({"content": val})
+                    elif kind == "reasoning":
+                        chunk({"reasoning_content": val})
+                    elif kind == "tool":
+                        chunk({"tool_calls": [{"index": n_tools[0], **val}]})
+                        n_tools[0] += 1
 
                 try:
+                    chunk({"role": "assistant", "content": ""})
                     res = server.generate(body, emit, self.gone, arrived)
                     if res["finish"] == "cancelled":
                         print("client went away: generation stopped", flush=True)
                         return
-                except Exception as e:
-                    mx.inc("requests_total", finish="error")
-                    self._json(500, {"error": {"message": str(e)}})
+                    t = res["timing"]
+                    usage = {"prompt_tokens": t["prompt_tokens"], "completion_tokens": t["completion_tokens"],
+                             "total_tokens": t["prompt_tokens"] + t["completion_tokens"]}
+                    chunk({}, res["finish"], usage if (body.get("stream_options") or {}).get("include_usage") else None)
+                    send("[DONE]")
+                    self.wfile.write(b"0\r\n\r\n")
+                except (BrokenPipeError, ConnectionResetError):
+                    print("client went away", flush=True)
+                    if res is None:
+                        mx.inc("requests_total", finish="cancelled")
+                except Exception as e:  # report inside the stream
+                    print(f"error: {e}", flush=True)
+                    if res is None:
+                        mx.inc("requests_total", finish="error")
+                    try:
+                        send({"error": {"message": str(e)}})
+                        self.wfile.write(b"0\r\n\r\n")
+                    except Exception:
+                        pass
                     server.exit_if_broken()
+                return
+            parts = {"content": [], "reasoning": []}
+
+            def emit(kind, val):
+                if kind in parts:
+                    parts[kind].append(val)
+
+            try:
+                res = server.generate(body, emit, self.gone, arrived)
+                if res["finish"] == "cancelled":
+                    print("client went away: generation stopped", flush=True)
                     return
-                msg = {"role": "assistant", "content": "".join(parts["content"]) or None}
-                if parts["reasoning"]:
-                    msg["reasoning_content"] = "".join(parts["reasoning"])
-                if res["tool_calls"]:
-                    msg["tool_calls"] = res["tool_calls"]
-                t = res["timing"]
-                self._json(200, {"id": cid, "object": "chat.completion", "created": created, "model": server.args.name,
-                                 "choices": [{"index": 0, "message": msg, "finish_reason": res["finish"]}],
-                                 "usage": {"prompt_tokens": t["prompt_tokens"], "completion_tokens": t["completion_tokens"],
-                                           "total_tokens": t["prompt_tokens"] + t["completion_tokens"]},
-                                 "timings": t})
+            except Exception as e:
+                mx.inc("requests_total", finish="error")
+                self._json(500, {"error": {"message": str(e)}})
+                server.exit_if_broken()
+                return
+            msg = {"role": "assistant", "content": "".join(parts["content"]) or None}
+            if parts["reasoning"]:
+                msg["reasoning_content"] = "".join(parts["reasoning"])
+            if res["tool_calls"]:
+                msg["tool_calls"] = res["tool_calls"]
+            t = res["timing"]
+            self._json(200, {"id": cid, "object": "chat.completion", "created": created, "model": server.args.name,
+                             "choices": [{"index": 0, "message": msg, "finish_reason": res["finish"]}],
+                             "usage": {"prompt_tokens": t["prompt_tokens"], "completion_tokens": t["completion_tokens"],
+                                       "total_tokens": t["prompt_tokens"] + t["completion_tokens"]},
+                             "timings": t})
 
     return Handler
 
@@ -1429,6 +1637,11 @@ def main():
     ap.add_argument("--n-ctx", type=int, default=32768)
     ap.add_argument("--chunk", type=int, default=0, help="prompt chunk size (0: the largest of 1024/512/256/128 that fits the free VRAM)")
     ap.add_argument("--kv-bits", type=int, default=8, choices=(8, 4), help="K/V cache precision")
+    ap.add_argument("--parallel", type=int, default=int(os.environ.get("ARCANGEL_PARALLEL", "1") or 1),
+                    help="requests served at the same time (like llama.cpp's --parallel): N slots of n-ctx / N tokens each, "
+                         "taking turns at the GPU (default: ARCANGEL_PARALLEL or 1)")
+    ap.add_argument("--prompt-slice", type=int, default=0,
+                    help="with --parallel: prompt tokens read per turn while other requests wait (0: one prompt chunk)")
     ap.add_argument("--stash-ram-gb", type=float, default=None,
                     help="host RAM for stashed conversations (default: a quarter of the machine's RAM)")
     ap.add_argument("--host", default="127.0.0.1")

@@ -2,6 +2,7 @@
 """Unit tests for copy-drafting speculative decoding in server/inkling_server.py (no GPU/.so required)."""
 import sys
 from collections.abc import Callable
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -185,7 +186,7 @@ def make_server(eng, tok, spec_copy=False, spec_dspark=None, spec_draft_k=3, spe
     s.eos_id = tok.token_to_id("<|endoftext|>")
     s.eng = eng
     s.rng = np.random.default_rng(123)
-    s.render = lambda body: ""
+    s.render = lambda body: ("", True)
     s.stats = {"started": 0, "requests": 0, "prompt_tokens": 0, "completion_tokens": 0, "gen_s": 0.0, "last": None, "last_at": None}
     return s
 
@@ -687,3 +688,158 @@ def test_metrics_integration_counts_error_before_dead_engine_exit(stream):
         finally:
             httpd.shutdown()
             worker.join()
+
+
+class MockSlotEngine(MockEngine):
+    """MockEngine with --parallel slots: per-slot state swapped in by use(); every call checks it runs on its slot."""
+
+    def __init__(self, n_vocab, n_ctx, next_fn, n_seq):
+        super().__init__(n_vocab, n_ctx, next_fn)
+        self.dspark_injected_until = 0  # use() saves it before a slot's first prompt
+        self.n_seq = n_seq
+        self.slots = [SimpleNamespace(id=i, tokens=[], hist=[], logits=np.zeros(n_vocab, dtype=np.float32), pending=False,
+                                     injected=0)
+                      for i in range(n_seq)]
+        self.cur = self.slots[0]
+        self.log = []  # (slot, op) in engine order
+        self.inside = 0
+
+    def use(self, i):
+        assert self.inside == 0, "slot switched during an engine call"
+        c = self.cur
+        c.tokens, c.hist, c.logits, c.pending = self.tokens, self.committed_hist, self.logits, self.uncommitted_verify
+        c.injected = self.dspark_injected_until
+        assert not c.pending, "slot switched with an uncommitted check"
+        self.cur = n = self.slots[i]
+        self.tokens, self.committed_hist, self.logits, self.uncommitted_verify = n.tokens, n.hist, n.logits, n.pending
+        self.dspark_injected_until = n.injected
+
+    def load_prompt(self, toks, turn=None, slice_n=0, gone=None):
+        if turn is None:
+            return super().load_prompt(toks)
+        for i in range(0, len(toks), slice_n):
+            with turn():
+                self.log.append((self.cur.id, "prefill"))
+                if i + slice_n >= len(toks):
+                    return super().load_prompt(toks)
+
+    def step(self, tok, pos):
+        self.log.append((self.cur.id, "step"))
+        self.inside += 1
+        time.sleep(0.001)  # a GPU call: the other requests' threads run meanwhile and queue for their turns
+        self.inside -= 1
+        super().step(tok, pos)
+
+    def verify(self, toks, pos0):
+        self.log.append((self.cur.id, "verify"))
+        return super().verify(toks, pos0)
+
+
+def test_parallel_slots_interleave_and_match_serial():
+    import threading
+    # each request's continuation depends only on its own sequence: a slot mix-up changes the output
+    nxt = lambda seq: (seq[-1] * 7 + len(seq)) % 300 + 10
+    prompts = [[1, 2, 3, 4, 5, 6] * 3, [9, 8, 7] * 5, [40 + i for i in range(20)]]
+    tok = StubTokenizer({}, make_specials())
+    serial = []
+    for p in prompts:
+        eng = MockEngine(400, 512, nxt)
+        s = make_server(eng, tok, max_tokens=40)
+        s.tok.encode = lambda _p, add_special_tokens=False, p=p: SimpleNamespace(ids=list(p))
+        s.generate({"messages": [], "temperature": 0.0}, lambda k, v: None)
+        serial.append(list(eng.committed_hist))
+
+    eng = MockSlotEngine(400, 512, nxt, n_seq=len(prompts))
+    s = make_server(eng, tok, max_tokens=40)
+    s.parallel = len(prompts)
+    s.prompt_slice = 4
+    s.turns = srv.Turns()
+    s.slot_cv = threading.Condition()
+    s.slot_busy = [False] * len(prompts)
+    s.slot_used = [0.0] * len(prompts)
+    s.stats_lock = threading.Lock()
+    by_text = {}
+    s.render = lambda body: (body["p"], True)
+    s.tok.encode = lambda text, add_special_tokens=False: SimpleNamespace(ids=list(by_text[text]))
+    gate = threading.Barrier(len(prompts))
+    results = [None] * len(prompts)
+
+    def run(i):
+        by_text[f"p{i}"] = prompts[i]
+        gate.wait()
+        results[i] = s.generate({"messages": [], "temperature": 0.0, "p": f"p{i}"}, lambda k, v: None)
+
+    th = [threading.Thread(target=run, args=(i,)) for i in range(len(prompts))]
+    for t in th:
+        t.start()
+    for t in th:
+        t.join(timeout=30)
+    assert all(r is not None for r in results)
+    got = {tuple(sl.hist if sl is not eng.cur else eng.committed_hist) for sl in eng.slots}
+    assert got == {tuple(h) for h in serial}
+    # the requests took turns: some slot ran between two steps of another
+    order = [sl for sl, _ in eng.log]
+    switches = sum(1 for a, b in zip(order, order[1:]) if a != b)
+    assert switches >= 2 * len(prompts), switches
+    assert not any(s.slot_busy)
+
+
+def test_slot_choice_keeps_other_conversations():
+    """A prompt sharing only a few tokens with a slot's conversation (the chat template's start) takes an empty slot,
+    not that one; a follow-up goes back to its own slot; with no empty slot, the least recently used goes."""
+    import threading
+    s = object.__new__(srv.Server)
+    s.eng = SimpleNamespace(slots=[SimpleNamespace(tokens=[]) for _ in range(3)])
+    s.slot_cv = threading.Condition()
+    s.slot_busy = [False] * 3
+    s.slot_used = [0.0] * 3
+    head = [1, 2, 3]
+    a, b = head + list(range(100, 200)), head + list(range(300, 400))
+    i = s.acquire_slot(a)
+    s.eng.slots[i].tokens = a + [7, 8]
+    s.release_slot(i)
+    j = s.acquire_slot(b)
+    assert j != i
+    s.eng.slots[j].tokens = b
+    s.release_slot(j)
+    assert s.acquire_slot(a + [7, 8, 9]) == i  # its follow-up
+    s.release_slot(i)
+    k = s.acquire_slot([5, 6])
+    s.eng.slots[k].tokens = [5, 6]
+    s.release_slot(k)
+    assert k not in (i, j)
+    s.slot_used = [3.0, 1.0, 2.0]
+    assert s.acquire_slot([9, 9, 9]) == 1  # all hold something else: the least recently used
+
+
+def test_turns_share_the_gpu_between_a_long_prompt_and_an_answer():
+    """While a long prompt is read in slices, an answer being written in another slot keeps getting turns (about
+    half the time), though it comes back for each step only after its last one."""
+    import threading
+    t = srv.Turns()
+    log = []
+    stop = threading.Event()
+
+    def prompt():
+        while not stop.is_set():
+            t.acquire("prompt")
+            log.append("p")
+            time.sleep(0.03)
+            t.release()
+
+    th = threading.Thread(target=prompt)
+    th.start()
+    time.sleep(0.05)
+    t0 = time.monotonic()
+    for _ in range(20):
+        t.acquire("gen")
+        log.append("g")
+        time.sleep(0.003)
+        t.release()
+        time.sleep(0.001)  # the answer's own work between two steps (parsing, sending)
+    gen_s = time.monotonic() - t0
+    stop.set()
+    th.join()
+    # strict alternation would be 20 slices of 30 ms (0.6 s); a fair share is ~2 x 20 x 3 ms plus a slice or two
+    assert gen_s < 0.3, gen_s
+    assert "p" in log[log.index("g"):]  # and the prompt still got turns in between

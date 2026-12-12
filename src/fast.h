@@ -40,7 +40,9 @@ public:
     // use_graph = false submits kernels directly (debugging, and the per-visit hook)
     // prompt_chunk: tokens per prompt chunk (bigger = fewer expert-weight decodes per token, more memory)
     // kv_bits: 8 (int8) or 4 (q4_0-style) K/V cache; env INK_KV overrides
-    FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_graph = true, int prompt_chunk = 256, int kv_bits = 8);
+    // n_seq: independent sequences of n_ctx tokens each (the server's --parallel slots, select_seq)
+    FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_graph = true, int prompt_chunk = 256, int kv_bits = 8,
+               int n_seq = 1);
     ~FastEngine();
     FastEngine(const FastEngine &) = delete;
     FastEngine & operator=(const FastEngine &) = delete;
@@ -101,7 +103,7 @@ public:
     static inline bool lib_required = false;
     struct PromptScratch;
     struct MemPlan;
-    static MemPlan plan_memory(const Model & m, int n_ctx, int TB, int kv_bits, uint64_t free_bytes);
+    static MemPlan plan_memory(const Model & m, int n_ctx, int TB, int kv_bits, uint64_t free_bytes, int n_seq = 1);
     static double prompt_score(const MemPlan & mp, int TB);
     static int fa2_setting() { const char * e = getenv("INK_FA2"); return e ? atoi(e) : 2; }  // prompt attention kernel (prefill.cpp)
     struct PromptScratch { uint64_t bt = 0, kvp = 0, bth = 0, dqw = 0, dqx = 0, rows = 0, np = 0, T = 0, maxc = 0; int G = 1; } ps_;
@@ -135,6 +137,12 @@ public:
     void stash(Snapshot & dst, const Snapshot & src);
     bool is_swa_slot(int slot) const;
     int kv_bits() const { return kv4_ ? 4 : 8; }
+
+    // Parallel sequences: each has its own K/V caches, sliding-window rings, convolution histories and recorded
+    // command graphs (they hold its buffers); the weights, scratch and hot-expert cache are shared. select_seq(s) makes
+    // s the sequence every other call works on (a check not yet committed is dropped). Snapshots work on the active one.
+    int n_seq() const { return n_seq_; }
+    void select_seq(int s);
 
     // Called after each visit of a prompt chunk with "l_out-<slot>", the device array [n][n_embd] and n.
     std::function<void(const std::string & name, const float * dev, int n)> bhook;
@@ -307,6 +315,26 @@ public:
     int expert_cache_slots() const { return cache_slots_; }
 private:
     std::vector<float> logits_;
+
+    // parallel sequences: the active one's state is in the members (kc_, vc_, ks_, vs_, hist_, graphs_, vgraphs_, ...),
+    // the others are parked here (select_seq swaps them in)
+    struct SeqState {
+        std::vector<int8_t *> kc, vc;
+        std::vector<sycl::half *> ks, vs;
+        std::vector<float *> hist;
+        std::vector<std::unique_ptr<ExecGraph>> graphs;
+        std::vector<int> cpu_seq;
+        std::vector<char> seg_cache;
+        std::unique_ptr<ExecGraph> vgraphs[4];
+        std::vector<std::unique_ptr<ExecGraph>> vsegs[4];
+        std::vector<std::array<int, 2>> vsegk[4];
+        float ** vhist = nullptr;
+    };
+    void swap_seq(SeqState & st);
+    void make_vhist();  // the active sequence's device table of its convolution histories (commit)
+    std::vector<SeqState> seqs_;
+    int n_seq_ = 1, cur_seq_ = 0;
+    bool use_graph_ = true;
 
     // prompt chunks: token-major [TB_][...] arrays (prefill.cpp)
     int TB_ = 256;

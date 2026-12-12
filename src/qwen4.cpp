@@ -1963,8 +1963,8 @@ void Engine::xchg(float * buf, size_t n) {
     q_.parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { buf[i] += other[i]; });
 }
 
-Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bits, const TpOpts & tp)
-    : q_(q), m_(m), n_ctx_(n_ctx), tp_(tp) {
+Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bits, const TpOpts & tp, int n_seq)
+    : q_(q), m_(m), n_ctx_(n_ctx), tp_(tp), n_seq_(std::max(1, n_seq)) {
     kv_bits_ = getenv("Q4_KV") ? atoi(getenv("Q4_KV")) : kv_bits;
     if (kv_bits_ != 16 && kv_bits_ != 8 && kv_bits_ != 4) throw std::runtime_error("qwen4 engine: K/V bits 16, 8 or 4");
     const Hp & h = m.hp;
@@ -1987,7 +1987,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         }
         const double fr = (double) free_vram();
         const double margin = (double) ((uint64_t) (getenv("Q4_MARGIN_MB") ? atoi(getenv("Q4_MARGIN_MB")) : 320) << 20);
-        const double kv = (double) nattn * ((double) n_ctx * h.n_head_kv * kv_rb(kv_bits_) * 2 + (double) (n_ctx / h.idx_pool + 1) * h.idx_dim * 4) +
+        const double kv = (double) n_seq_ * nattn * ((double) n_ctx * h.n_head_kv * kv_rb(kv_bits_) * 2 + (double) (n_ctx / h.idx_pool + 1) * h.idx_dim * 4) +
                           (double) SQ * (n_ctx / h.idx_pool + 1) * 4 + (double) n_ctx * h.n_head * 4;
         const double other = 450.0 * (1 << 20) + 24.0 * maxe;  // snapshots, MTP rows, attention partials, decode staging
         chunk = 512;
@@ -2098,6 +2098,48 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         m_res_ = dev((size_t) MR_ * HD);
         m_hin_ = dev((size_t) MR_ * HD);
         pending_h_ = dev(HD);
+    }
+    // parallel sequences: every other sequence's own state (the K/V caches, DeltaNet state and convolution histories,
+    // indexer keys, PLE history, MTP input), allocated like sequence 0's above; the hot-expert cache below takes what
+    // VRAM is left
+    {
+        const size_t crow = (size_t) std::max(SPEC_MAX_, 16) * HD;
+        catch_rows_ = dev(crow);
+        seqs_.resize(n_seq_);
+        for (int s = 1; s < n_seq_; ++s) {
+            SeqState & st = seqs_[s];
+            for (int il = 0; il < h.n_layer + (h.has_mtp ? 1 : 0); ++il) {
+                if (h.recurrent[il]) {
+                    st.conv.push_back(dev((size_t) (h.ssm_conv - 1) * h.conv_ch()));
+                    st.ssm.push_back(dev((size_t) h.ssm_heads * h.ssm_state * h.ssm_state));
+                    q_.fill(st.conv.back(), 0.0f, (size_t) (h.ssm_conv - 1) * h.conv_ch());
+                    q_.fill(st.ssm.back(), 0.0f, (size_t) h.ssm_heads * h.ssm_state * h.ssm_state);
+                    st.kc.push_back(nullptr);
+                    st.vc.push_back(nullptr);
+                    st.kraw.push_back(nullptr);
+                    st.kpl.push_back(nullptr);
+                } else {
+                    st.conv.push_back(nullptr);
+                    st.ssm.push_back(nullptr);
+                    const size_t n = (size_t) n_ctx * h.n_head_kv * kv_rb(kv_bits_);
+                    st.kc.push_back(sycl::malloc_device<uint8_t>(n, q_));
+                    st.vc.push_back(sycl::malloc_device<uint8_t>(n, q_));
+                    if (!st.kc.back() || !st.vc.back()) throw std::runtime_error("qwen4 engine: KV allocation failed (parallel sequences)");
+                    allocs_.push_back(st.kc.back());
+                    allocs_.push_back(st.vc.back());
+                    st.kraw.push_back(dev((size_t) kring_ * h.idx_dim));
+                    st.kpl.push_back(dev((size_t) (n_ctx / h.idx_pool + 1) * h.idx_dim));
+                }
+            }
+            st.ple_hist = dev((size_t) (h.ple_conv - 1) * h.ple_ngram * HD);
+            q_.fill(st.ple_hist, 0.0f, (size_t) (h.ple_conv - 1) * h.ple_ngram * HD);
+            if (h.has_mtp) {
+                st.pending_h = dev(HD);
+                q_.fill(st.pending_h, 0.0f, HD);
+            }
+            st.catch_rows = dev(crow);
+        }
+        q_.wait();
     }
     cq_ = std::make_unique<sycl::queue>(make_queue_in(q_.get_context(), q_.get_device()));
     // batched path scratch: a chunk of TB_ tokens (big: the prompt chunk; small: 128 rows for decode, checks, MTP rows
@@ -2525,6 +2567,39 @@ void Engine::reset() {
     q_.wait();
     toks_.clear();
     catch_n_ = 0;
+}
+
+void Engine::swap_seq(SeqState & st) {
+    std::swap(conv_, st.conv);
+    std::swap(ssm_, st.ssm);
+    std::swap(kc_, st.kc);
+    std::swap(vc_, st.vc);
+    std::swap(kraw_, st.kraw);
+    std::swap(kpl_, st.kpl);
+    std::swap(ple_hist_, st.ple_hist);
+    std::swap(pending_h_, st.pending_h);
+    std::swap(catch_rows_, st.catch_rows);
+    std::swap(toks_, st.toks);
+    std::swap(catch_n_, st.catch_n);
+    std::swap(sel_on_, st.sel_on);
+    std::swap(fgraphs_, st.fgraphs);  // recorded passes hold the sequence's buffers
+}
+
+void Engine::select_seq(int s) {
+    if (s < 0 || s >= n_seq_) throw std::runtime_error("qwen4 engine: no sequence " + std::to_string(s));
+    if (s == cur_seq_) return;
+    if (cpu_pend_ >= 0) cpu_flush();
+    drain_fills();
+    q_.wait();
+    const size_t HD = (size_t) m_.hp.hc * m_.hp.n_embd;
+    // a commit leaves the accepted rows' trunk residuals in the shared batch scratch for the next draft(): keep a copy
+    if (catch_n_ > 0) q_.memcpy(catch_rows_, b_res_, (size_t) catch_n_ * HD * sizeof(float));
+    swap_seq(seqs_[cur_seq_]);  // park the active sequence
+    swap_seq(seqs_[s]);         // bring s in
+    cur_seq_ = s;
+    if (catch_n_ > 0) q_.memcpy(b_res_, catch_rows_, (size_t) catch_n_ * HD * sizeof(float));
+    last_T_ = 0;  // a check is committed before another sequence runs
+    q_.wait();
 }
 
 void Engine::emit(const std::string & name, int il, const float * p, int64_t n) {

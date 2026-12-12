@@ -29,6 +29,7 @@ timings and how much of the context is in use. `GET /metrics` gives the same and
 | `ARCANGEL_EXPERT_CACHE_MB` | offload setup: VRAM for the cache of frequently used experts (default: what is free) |
 | `ARCANGEL_STASH_RAM_GB` | RAM for stashed conversations (default: a quarter of RAM) |
 | `ARCANGEL_CHUNK` | prompt chunk in tokens (default: the largest that fits, 2048 on the Pro B70 and 1024 elsewhere; bigger reads prompts faster on big chips, at some VRAM) |
+| `ARCANGEL_PARALLEL` | **experimental**: requests served at the same time (default 1); see [Several requests at once](usage.md#several-requests-at-once-experimental) |
 | `ARCANGEL_DEVICE` | which GPU to use on multi-GPU machines (default: the one with the most memory) |
 | `ARCANGEL_TP`, `ARCANGEL_TP_DEVS` | **experimental**: `ARCANGEL_TP=2` splits the model across two cards (the two discrete cards with the most memory, or `ARCANGEL_TP_DEVS=0,1`); see [Two cards](usage.md#two-cards-experimental) |
 
@@ -91,6 +92,26 @@ rate(arcangel_prompt_seconds_total[5m]) + rate(arcangel_generation_seconds_total
   `ARCANGEL_SPEC=/path/to/dspark-Inkling-2-Mini-Q8_0.gguf` (the current file from Unsloth's repository; the
   `_Old` one does not work). It helps on Lunar Lake and is slower than copy drafting on discrete cards.
   With offloading, copy drafting and DFlash2 work too (DSpark does not).
+
+## Several requests at once (experimental)
+
+`ARCANGEL_PARALLEL=4` (or `--parallel 4`) works like llama.cpp's `--parallel 4`: the context is split into four
+slots of `ARCANGEL_CTX / 4` tokens. Each slot keeps its own conversation on the GPU (K/V cache, sliding-window and
+recurrent state), so up to four clients (agents, a chat UI, their side requests) are served at once and none of
+them re-reads its prompt because another one ran in between. A request goes back to the slot whose conversation it continues, else
+to an empty slot, else to the least recently used one; a fifth request waits for a slot.
+
+The slots take turns at the GPU one decode step (or speculative check) at a time. Long prompts are read one
+prompt chunk at a time (`--prompt-slice` sets the tokens), and while a long prompt and answers in other slots both
+wait, each gets about half of the GPU time, so a long prompt does not hold up the answers being written meanwhile
+(Arc Pro B50, Qwen4: a short request beside a 55k-token prompt starts in 1.4 s and writes at full speed; the long
+prompt takes about as long as alone). The turns are not batched together the way llama.cpp's are: the speed is shared, so
+two answers written at once each go at about half the speed of one. `GET /stats` lists the slots
+(`busy`, `ctx_used`).
+
+Copy drafting and Qwen4's MTP drafts work in every slot. The DSpark and DFlash2 draft models hold one
+conversation's state, so they are not loaded with `--parallel` above 1, nor is tensor parallel (`ARCANGEL_TP`)
+supported with it.
 
 ## Two cards (experimental)
 
