@@ -1284,3 +1284,81 @@ def test_metrics_stash_gauges_over_http():
     assert m["arcangel_stash_bytes"] == 300000
     assert m["arcangel_stash_budget_bytes"] == 4 * 2**30
     assert m["arcangel_stashed_conversations"] == 1
+
+
+# --------------------------------------------------------------------------------------------------
+# several cards with the session cache: a resumed session goes where it displaces least
+
+class FakeDiskCache:
+    """lookup() answers with a saved conversation of `p` tokens when it is a prefix of the prompt and fits n_ctx."""
+
+    def __init__(self, saved, min_tokens=1000):
+        self.saved, self.min_tokens = list(saved), min_tokens
+
+    def lookup(self, toks, n_ctx):
+        p = len(self.saved)
+        if p < len(toks) and p < n_ctx and list(toks[:p]) == self.saved:
+            return SimpleNamespace(p=p)
+        return None
+
+
+def test_resumed_session_goes_to_the_idle_card_not_over_a_live_one():
+    tok = StubTokenizer({}, make_specials())
+    e0, e1 = MockEngine(400, 100000, lambda seq: 6), MockEngine(400, 100000, lambda seq: 6)
+    s = make_pool_server([e0, e1], tok)
+    system = list(range(10, 5010))                     # 5,000 tokens every session starts with
+    old = system + list(range(20000, 45000))           # the session to resume: 30,000 tokens, saved on disk
+    other = system + list(range(60000, 70000))         # card 0 holds another session with the same start
+    e0.tokens, e0.prompt_len = list(other), len(other)
+    cache = FakeDiskCache(old)
+    e0.cache = e1.cache = cache
+    prompt = old + [5, 6, 7]
+    # without the session cache card 0 wins on the shared start (5,000 tokens) and would be overwritten
+    e0.cache = e1.cache = None
+    assert s.acquire_card(prompt) == 0
+    s.release_card(0)
+    # with it: the empty card loads the session from disk; card 0 keeps its conversation
+    e0.cache = e1.cache = cache
+    assert s.acquire_card(prompt) == 1
+    s.release_card(1)
+
+
+def test_resumed_session_prefers_the_card_it_continues_then_the_least_recently_used():
+    tok = StubTokenizer({}, make_specials())
+    e0, e1 = MockEngine(400, 100000, lambda seq: 6), MockEngine(400, 100000, lambda seq: 6)
+    s = make_pool_server([e0, e1], tok)
+    old = list(range(10, 40010))                       # 40,000 tokens saved on disk
+    e0.tokens, e0.prompt_len = list(range(90000, 92000)), 2000   # an unrelated conversation
+    e1.tokens, e1.prompt_len = old[:3000], 3000                   # an older turn of this very session
+    e0.cache = e1.cache = FakeDiskCache(old)
+    assert s.acquire_card(old + [1]) == 1  # nothing to lose on card 1
+    s.release_card(1)
+    e1.tokens, e1.prompt_len = list(range(95000, 96000)), 1000   # now both hold other conversations
+    s.used = [5.0, 9.0]
+    assert s.acquire_card(old + [1]) == 0  # the least recently used
+    s.release_card(0)
+
+
+def test_resumed_session_only_on_a_card_whose_context_fits_it():
+    tok = StubTokenizer({}, make_specials())
+    small, big = MockEngine(400, 32768, lambda seq: 6), MockEngine(400, 262144, lambda seq: 6)
+    s = make_pool_server([small, big], tok)
+    old = list(range(10, 30010))                        # 30,000 tokens: fits both contexts
+    small.cache = big.cache = FakeDiskCache(old)
+    assert s.acquire_card(old + [1]) == 0              # both empty, both fit: the first listed
+    s.release_card(0)
+    longer = list(range(10, 40010))                     # 40,000 tokens: only the big card's context holds it
+    small.cache = big.cache = FakeDiskCache(longer)
+    assert s.acquire_card(longer + [1]) == 1
+    s.release_card(1)
+
+
+def test_disk_does_not_override_a_card_that_already_holds_the_prompt():
+    tok = StubTokenizer({}, make_specials())
+    e0, e1 = MockEngine(400, 100000, lambda seq: 6), MockEngine(400, 100000, lambda seq: 6)
+    s = make_pool_server([e0, e1], tok)
+    conv = list(range(10, 30010))
+    e1.tokens, e1.prompt_len = list(conv), len(conv)    # card 1 holds it live
+    e0.cache = e1.cache = FakeDiskCache(conv[:29000])   # disk has a little less: no gain
+    assert s.acquire_card(conv + [1, 2]) == 1
+    s.release_card(1)

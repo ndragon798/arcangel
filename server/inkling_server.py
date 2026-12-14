@@ -1590,13 +1590,35 @@ class Server:
             mx.queue_leave(time.time() - arrived)
             yield
 
+    def disk_reuse(self, toks, cards):
+        """Prompt tokens a saved conversation (session cache) would bring back on each of these cards: {card: tokens}.
+        The cache is shared, but each card only loads what fits its context."""
+        out, t = {}, None
+        for i in cards:
+            c = getattr(self.engines[i], "cache", None)
+            if c is None or len(toks) <= c.min_tokens:
+                continue
+            if t is None:
+                t = np.asarray(toks, dtype=np.int32)
+            e = c.lookup(t, self.engines[i].n_ctx)
+            if e is not None:
+                out[i] = e.p
+        return out
+
     def acquire_card(self, toks, gone=None):
         """A free card for a prompt (waits while every card that fits it is busy): the one holding most of it (live or
         stashed, at least MIN_REUSE tokens), else an empty one, else the least recently used. The cards listed first
         go first on ties (list the main card first). None when the client left during the wait (gone()): no card is
-        taken, as the whole prompt would be read before generation notices."""
+        taken, as the whole prompt would be read before generation notices.
+
+        A conversation the session cache holds much more of than any free card (Engine.DISK_MIN_GAIN) loads from disk
+        on whichever card takes it, so it goes where it displaces least: an empty card, else one whose live
+        conversation this prompt simply continues, else the least recently used. Without this, a card holding another
+        conversation that only shares the start (an agent's system prompt and tools) would win on reuse and have its
+        conversation pushed out while the other card sat idle."""
         n = len(self.engines)
         fits = [i for i in range(n) if len(toks) < self.engines[i].n_ctx] or list(range(n))
+        disk = self.disk_reuse(toks, fits)  # outside the pool lock: lookups compare token arrays
         with self.pool:
             while all(self.busy[i] for i in fits):
                 self.pool.wait(None if gone is None else self.GONE_POLL)
@@ -1605,7 +1627,15 @@ class Server:
             free = [i for i in fits if not self.busy[i]]
             reuse = {i: prompt_reuse(self.engines[i], toks) for i in free}
             best = max(free, key=lambda i: (reuse[i], -i))
-            if reuse[best] < self.MIN_REUSE:
+            from_disk = [i for i in free if disk.get(i, 0) >= reuse[best] + Engine.DISK_MIN_GAIN]
+            if from_disk:
+                e = self.engines
+                empty = [i for i in from_disk if not e[i].tokens and not getattr(e[i], "stash", None)]
+                # its live prompt is all inside this one (an older turn of the same conversation): nothing is lost
+                continued = [i for i in from_disk if getattr(e[i], "prompt_len", 0) and
+                             Engine.lcp(e[i].tokens[:e[i].prompt_len], toks) == e[i].prompt_len]
+                best = (empty or continued or [min(from_disk, key=lambda i: (self.used[i], i))])[0]
+            elif reuse[best] < self.MIN_REUSE:
                 empty = [i for i in free if not self.engines[i].tokens and not getattr(self.engines[i], "stash", None)]
                 best = empty[0] if empty else min(free, key=lambda i: (self.used[i], i))
             self.busy[best] = True
