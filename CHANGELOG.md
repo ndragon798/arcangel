@@ -16,6 +16,9 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## Unreleased (nightly)
 
+- **Stashing when two conversations share a long start:** a conversation is now stashed whenever switching would lose
+  1,024+ of its tokens. Before, two agent sessions with the same long system prompt never stashed each other. The log
+  now says when a conversation is stashed, switched back to (with the restore time) or dropped.
 - **Qwen4: conversation stashes.** Switching between two long conversations no longer re-reads the other one from
   scratch (a 160k-token conversation: ~160 s on a B50). As with Inkling, the server keeps up to three conversations in
   host RAM: their K/V rows, the indexer's pooled keys and the recurrent state (C API `ink_stash`; ~13.4 KB a token
