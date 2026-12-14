@@ -258,6 +258,7 @@ class SessionCache:
                      f"{', ' + why if why else ''})")
             if self.metrics is not None:
                 self.metrics.inc("session_cache_saves_total")
+                self.metrics.observe("session_cache_save_seconds", dt)
                 self.metrics.inc("session_cache_written_bytes_total", written)
             self._evict(keep=id_)
             return written
@@ -309,5 +310,7 @@ class SessionCache:
                 self.entries.pop(e.id, None)
                 shutil.rmtree(e.dir, ignore_errors=True)
                 total -= e.nbytes
+                if self.metrics is not None:
+                    self.metrics.inc("session_cache_evictions_total")
                 self.log(f"cache: evicted a conversation from disk ({e.p} tokens, {_gib(e.nbytes):.2f} GiB, last used "
                          f"{_age(now - e.last_used)} ago; {_gib(total):.1f} of {_gib(self.budget):.0f} GiB)")

@@ -22,7 +22,9 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   the RAM stash keeps. Saves append only what is new: when the server switches away, before a sleep, on SIGTERM,
   and every 16k new tokens. Capped at `ARCANGEL_SESSION_CACHE_GB` (50), least recently used first. Saved state
   is used only by the same model, K/V setting and engine build. C API: `ink_kv_layout`, `ink_rows_read` /
-  `ink_rows_write`, `ink_state_save` / `ink_state_load`.
+  `ink_rows_write`, `ink_state_save` / `ink_state_load`. Metrics for both caches: `prompt_reused_tokens_total`
+  by source (`live`, `stash`, `disk`), the RAM stashes per card (bytes against the budget, stashes, switches back,
+  drops by reason, restore time) and the session cache's saves, loads, misses, evictions and errors.
 - **Stashing when two conversations share a long start:** a conversation is now stashed whenever switching would lose
   1,024+ of its tokens. Before, two agent sessions with the same long system prompt never stashed each other. The log
   now says when a conversation is stashed, switched back to (with the restore time) or dropped.

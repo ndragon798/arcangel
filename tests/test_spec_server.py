@@ -1194,3 +1194,93 @@ def test_cards_wake_together(monkeypatch):
         assert s.busy == [False, False]
     assert reopened == [("lib.so", [e0, e1])]
     assert e0.counts["open"] == 0  # the cards open together (ink_open_shared), never one by one
+
+
+# --------------------------------------------------------------------------------------------------
+# cache metrics: RAM stashes and where reused prompt tokens came from
+
+def make_stash_engine(device=None, budget=1 << 40):
+    """A real Engine's stash logic over a stub library (stash / drop / save succeed)."""
+    e = srv.Engine.__new__(srv.Engine)
+    e.lib = SimpleNamespace(ink_stash=lambda h, a, b: 0, ink_drop=lambda h, a: 0, ink_save=lambda h, a, b: 0)
+    e.h, e.device, e.cache = 1, device, None
+    e.stash, e.prompt_len, e.tokens = None, 0, []
+    e.stash_bpt, e.stash_budget = 100, budget
+    e.metrics = srv.Metrics(devices=[None if device is None else str(device)])
+    return e
+
+
+def test_metrics_cache_series_exist_from_the_start():
+    s = parse_metrics(srv.Metrics(devices=["1", "0"]).render())
+    for dev in ("0", "1"):
+        for src in ("live", "stash", "disk"):
+            assert s[f'arcangel_prompt_reused_tokens_total{{device="{dev}",source="{src}"}}'] == 0
+        assert s[f'arcangel_stashes_total{{device="{dev}"}}'] == 0
+        assert s[f'arcangel_stash_drops_total{{device="{dev}",reason="budget"}}'] == 0
+        assert s[f'arcangel_stash_restore_seconds_count{{device="{dev}"}}'] == 0
+    assert s['arcangel_session_cache_errors_total{op="save"}'] == 0
+    assert s["arcangel_session_cache_misses_total"] == 0
+
+
+def test_metrics_stash_counts_and_drop_reasons():
+    n = srv.Engine.STASH_MAX
+    e = make_stash_engine(device=0, budget=100 * (2000 * n + 1000))  # room for n stashes of 2,000 tokens
+    for k in range(n + 1):
+        e.tokens = [k + 10] * 2000
+        e.prompt_len = 2000
+        e._stash_active()
+    m = parse_metrics(e.metrics.render())
+    assert m['arcangel_stashes_total{device="0"}'] == n + 1
+    # the last stash is over both the count and the budget; the count wins the reason
+    assert m['arcangel_stash_drops_total{device="0",reason="count"}'] == 1
+    assert len(e.stash) == n and e.stash_bytes() == 100 * 2000 * n
+    e.stash_budget = 100 * (2000 * (n - 1) + 1000)
+    e._trim_stash()
+    m = parse_metrics(e.metrics.render())
+    assert m['arcangel_stash_drops_total{device="0",reason="budget"}'] == 1
+
+
+def test_metrics_reused_tokens_by_source():
+    prompt = [1, 3, 10, 11, 12]
+    tok = StubTokenizer({}, make_specials())
+    eng = MockEngine(400, 512, lambda seq: 6)
+    s = make_server(eng, tok)
+    s.tok.encode = lambda p, add_special_tokens=False: SimpleNamespace(ids=list(prompt))
+    s.metrics = srv.Metrics()
+
+    real = eng.load_prompt
+
+    def load(toks):  # report 3 of the 5 tokens as brought back from a RAM stash
+        real(toks)
+        eng.reuse_source = "stash"
+        return 2
+    eng.load_prompt = load
+    s.generate({"messages": [], "temperature": 0.0}, lambda k, v: None)
+    m = parse_metrics(s.metrics.render())
+    assert m['arcangel_prompt_reused_tokens_total{source="stash"}'] == 3
+    assert m['arcangel_prompt_reused_tokens_total{source="disk"}'] == 0
+
+
+def test_metrics_stash_gauges_over_http():
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    e = make_stash_engine(device=None, budget=4 * 2**30)
+    e.tokens, e.prompt_len = [7] * 3000, 3000
+    e._stash_active()
+    tok = StubTokenizer({}, make_specials())
+    s = make_server(MockEngine(400, 512, lambda seq: 6), tok)
+    s.engines = [e]
+    e.n_ctx = 512
+    s.args.name, s.args.kv_bits = "test-model", 8
+    s.version, s.lock, s.metrics = "9.9.9", threading.Lock(), e.metrics
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(s, metrics_only=True))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        m = parse_metrics(urllib.request.urlopen(f"http://127.0.0.1:{httpd.server_address[1]}/metrics").read().decode())
+    finally:
+        httpd.shutdown()
+    assert m["arcangel_stash_bytes"] == 300000
+    assert m["arcangel_stash_budget_bytes"] == 4 * 2**30
+    assert m["arcangel_stashed_conversations"] == 1

@@ -79,8 +79,8 @@ is deleted at start. In Docker, mount a writable folder owned by uid 10001 and p
 ```
 
 Logs: `cache: saved a conversation to disk (...)`, `cache: loaded a conversation from disk (...)`, `cache: evicted
-...`. Metrics: `session_cache_bytes`, `session_cache_entries`, `session_cache_saves_total`,
-`session_cache_written_bytes_total` (SSD writes), `session_cache_hits_total`, `session_cache_load_seconds`.
+...`. Metrics: see [Monitoring](#monitoring) (`session_cache_*`, and `prompt_reused_tokens_total{source="disk"}` for
+the prompt tokens it saved reading).
 
 ## Monitoring
 
@@ -114,7 +114,9 @@ are the cards' together. With one engine the label is there only when `ARCANGEL_
 | `prompt_tokens`, `completion_tokens` | histograms of request sizes |
 | `requests_running`, `requests_waiting` | gauges: the request generating now on each card (0 or 1) and those queued |
 | `context_used_tokens`, `context_size_tokens`, `stashed_conversations`, `kv_cache_bits` | gauges: each card's engine state |
-| `session_cache_bytes`, `session_cache_entries`, `session_cache_saves_total`, `session_cache_written_bytes_total`, `session_cache_hits_total`, `session_cache_load_seconds` | `ARCANGEL_SESSION_CACHE`: what it holds, the saves and bytes written, the loads and their times |
+| `prompt_reused_tokens_total{source}` | prompt tokens not read again, by where their state came from: `live` (the card held it), `stash` (RAM), `disk` (session cache); with the prefill speed, the time each cache saves |
+| `stash_bytes`, `stash_budget_bytes`, `stashes_total`, `stash_restores_total`, `stash_drops_total{reason}`, `stash_restore_seconds` | RAM stashes, per card: RAM in use against `ARCANGEL_STASH_RAM_GB`, conversations stashed and switched back to, and those dropped unused (`budget`: raise `ARCANGEL_STASH_RAM_GB`; `count`: two a card) |
+| `session_cache_bytes`, `session_cache_entries`, `session_cache_saves_total`, `session_cache_written_bytes_total`, `session_cache_save_seconds`, `session_cache_hits_total`, `session_cache_misses_total`, `session_cache_load_seconds`, `session_cache_evictions_total`, `session_cache_errors_total{op}` | `ARCANGEL_SESSION_CACHE`: what it holds, saves (bytes written: SSD wear) and their times, loads and long prompts nothing held, conversations evicted for the budget, failed saves and loads |
 | `sleeping`, `sleeps_total`, `wakes_total`, `wake_seconds` | `ARCANGEL_SLEEP_IDLE_SECONDS`: 1 while the engines are closed, the closes and reloads, a histogram of reload times |
 | `build_info{version,model}`, `last_request_timestamp_seconds`, `process_start_time_seconds` | the running server (the last without the prefix) |
 

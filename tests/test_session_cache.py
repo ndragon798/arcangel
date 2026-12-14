@@ -219,3 +219,35 @@ def test_files_are_private(tmp_path):
     assert all(f.stat().st_mode & 0o077 == 0 for f in d.iterdir())
     meta = json.loads((d / "meta.json").read_text())
     assert meta["p"] == 2000 and meta["state_file"] == "state-2000.bin"
+
+
+class Recorder:
+    """Stands in for the server's Metrics: what the cache counts."""
+
+    def __init__(self):
+        self.counts, self.observed = {}, {}
+
+    def inc(self, name, value=1, **labels):
+        self.counts[name] = self.counts.get(name, 0) + value
+
+    def observe(self, name, value, **labels):
+        self.observed.setdefault(name, []).append(value)
+
+
+def test_metrics_saves_loads_and_evictions(tmp_path):
+    c, _ = make(tmp_path)
+    c.metrics = rec = Recorder()
+    a = MockEngine()
+    for k in range(2):
+        t = toks_of(2000, 100 * k)
+        a.fill(t, k)
+        c.save(a, t)
+    assert rec.counts["session_cache_saves_total"] == 2
+    assert rec.counts["session_cache_written_bytes_total"] > 0
+    assert len(rec.observed["session_cache_save_seconds"]) == 2
+    e = next(iter(c.entries.values()))
+    c.load(e, MockEngine(), 8)
+    assert rec.counts["session_cache_hits_total"] == 1 and len(rec.observed["session_cache_load_seconds"]) == 1
+    c.budget = 1
+    c._evict()
+    assert rec.counts["session_cache_evictions_total"] == 2
