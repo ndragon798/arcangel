@@ -251,3 +251,25 @@ def test_metrics_saves_loads_and_evictions(tmp_path):
     c.budget = 1
     c._evict()
     assert rec.counts["session_cache_evictions_total"] == 2
+
+
+def test_an_unwritable_folder_fails_at_start_with_the_fix(tmp_path, monkeypatch):
+    import os
+    root = tmp_path / "cache"
+    root.mkdir()
+    os.chmod(root, 0o500)  # readable, not writable (as a root-owned Docker bind mount for the server's user)
+
+    def not_owner(*a, **k):  # the server's own chmod 700 fails too: it does not own the folder
+        raise PermissionError(1, "Operation not permitted")
+    monkeypatch.setattr(sc.os, "chmod", not_owner)
+    try:
+        if os.access(root, os.W_OK):
+            pytest.skip("running as root: the folder stays writable")
+        with pytest.raises(sc.CacheNotWritable) as exc:
+            sc.SessionCache(root, 1 << 30, 100, identity(), log=lambda m: None)
+        msg = str(exc.value)
+        assert "not writable" in msg and f"chown {os.getuid()}:{os.getgid()}" in msg
+        assert not any(p.name.startswith(".probe") for p in root.iterdir())
+    finally:
+        monkeypatch.undo()
+        os.chmod(root, 0o700)

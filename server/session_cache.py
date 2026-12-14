@@ -50,6 +50,10 @@ def model_identity(path):
     return {"name": os.path.basename(str(path)), "size": st.st_size, "head_sha256": file_sha256(path, 4 << 20)}
 
 
+class CacheNotWritable(OSError):
+    """The cache folder cannot be written by this process."""
+
+
 class Entry:
     __slots__ = ("id", "dir", "tokens", "p", "segments", "state_file", "nbytes", "last_used", "created")
 
@@ -119,7 +123,23 @@ class SessionCache:
             os.chmod(self.root, 0o700)
         except OSError:
             pass
+        self._check_writable()
         self._scan()
+
+    def _check_writable(self):
+        """Fail at start, once and clearly, when this process cannot create the files a save needs (e.g. a Docker bind
+        mount the server's user does not own), instead of failing every save."""
+        probe = self.root / f".probe-{uuid.uuid4().hex}"
+        try:
+            probe.mkdir(mode=0o700)
+            (probe / "f").write_bytes(b"x")
+            (probe / "f").unlink()
+            probe.rmdir()
+        except OSError as e:
+            shutil.rmtree(probe, ignore_errors=True)
+            uid, gid = os.getuid(), os.getgid()
+            raise CacheNotWritable(f"{self.root} is not writable by the server (uid {uid}): {e.strerror}. On the host: "
+                                   f"chown {uid}:{gid} the folder (Docker: the folder mounted there) and chmod 700") from e
 
     # ----------------------------------------------------------------------------------------------
     # index

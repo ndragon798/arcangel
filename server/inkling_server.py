@@ -1506,11 +1506,17 @@ class Server:
         if lay is None:
             print("cache: session cache: not available for this model (Qwen4 only for now)", flush=True)
             return None
-        from session_cache import SessionCache, file_sha256, model_identity
+        from session_cache import CacheNotWritable, SessionCache, file_sha256, model_identity
         t0 = time.time()
         identity = {"layout": lay[:7], "model": model_identity(args.model), "library": file_sha256(lib)}
-        cache = SessionCache(root, float(args.session_cache_gb) * 2**30, args.session_cache_min_tokens, identity,
-                             metrics=self.metrics)
+        try:
+            cache = SessionCache(root, float(args.session_cache_gb) * 2**30, args.session_cache_min_tokens, identity,
+                                 metrics=self.metrics)
+        except (CacheNotWritable, PermissionError) as e:
+            print(f"cache: session cache: OFF: {e}", flush=True)
+            if self.metrics is not None:
+                self.metrics.inc("session_cache_errors_total", op="save")
+            return None
         for e in self.engines:
             el = e.session_layout()
             if el is not None and el[:7] == lay[:7]:

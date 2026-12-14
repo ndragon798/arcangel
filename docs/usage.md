@@ -78,6 +78,9 @@ is deleted at start. In Docker, mount a writable folder owned by uid 10001 and p
     stop_grace_period: 60s
 ```
 
+If the server cannot write there (e.g. Docker created the folder as root), it says so once at start
+(`cache: session cache: OFF: ... chown 10001:10001 ...`) and runs without the cache.
+
 Logs: `cache: saved a conversation to disk (...)`, `cache: loaded a conversation from disk (...)`, `cache: evicted
 ...`. Metrics: see [Monitoring](#monitoring) (`session_cache_*`, and `prompt_reused_tokens_total{source="disk"}` for
 the prompt tokens it saved reading).
