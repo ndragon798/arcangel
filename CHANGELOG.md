@@ -16,6 +16,13 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## Unreleased (nightly)
 
+- **Qwen4: session cache on disk.** `ARCANGEL_SESSION_CACHE=/folder` (`--session-cache`) saves long
+  conversations' engine state (20,000+ tokens; ~13.4 KB a token), so they continue in about a second instead of
+  being read again (minutes at long context) after a restart, a sleep, or when more conversations are in use than
+  the RAM stash keeps. Saves append only what is new: when the server switches away, before a sleep, on SIGTERM,
+  and every 16k new tokens. Capped at `ARCANGEL_SESSION_CACHE_GB` (50), least recently used first. Saved state
+  is used only by the same model, K/V setting and engine build. C API: `ink_kv_layout`, `ink_rows_read` /
+  `ink_rows_write`, `ink_state_save` / `ink_state_load`.
 - **Stashing when two conversations share a long start:** a conversation is now stashed whenever switching would lose
   1,024+ of its tokens. Before, two agent sessions with the same long system prompt never stashed each other. The log
   now says when a conversation is stashed, switched back to (with the restore time) or dropped.

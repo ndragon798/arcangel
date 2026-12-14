@@ -885,6 +885,7 @@ ARCANGEL_REASONING=low
 # ARCANGEL_CHUNK=2048        # prompt chunk in tokens (default: the largest that fits, 2048 on a Pro B70, else 1024)
 # ARCANGEL_METRICS_PORT=9464 # Prometheus /metrics alone on this port (GET /metrics is on the API port too)
 # ARCANGEL_METRICS_HOST=0.0.0.0 # its address (default: the API's, 127.0.0.1); the API itself stays local
+# ARCANGEL_SESSION_CACHE=$HOME/.cache/arcangel/sessions # Qwen4: save long conversations, to continue after restarts
 # ARCANGEL_SLEEP_IDLE_SECONDS=600 # free the card's VRAM after this long without requests; the next one reloads the model
 EOF
 ok "$CONF_DIR/arcangel.env"

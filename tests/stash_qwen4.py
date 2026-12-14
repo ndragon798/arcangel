@@ -132,6 +132,46 @@ def main():
           f"continuing R {acc(srv_out):.0%}")
     ok = ok and n == len(Y) and acc(srv_out) >= 0.8
 
+    # the session cache on disk: save A, close and reopen the engine (a restart), A + Y continues from the files
+    import shutil
+    import tempfile
+
+    from session_cache import SessionCache
+    root = tempfile.mkdtemp(prefix="arcangel-session-test-")
+    try:
+        lay = e.session_layout()
+        cache = SessionCache(root, 8 * 2**30, 1000, {"layout": lay[:7], "model": {"name": "test"}, "library": "test"})
+        e.cache, e.layout = cache, lay
+        e.tokens, e.stash, e.prompt_len = [], None, 0
+        e.check(L.ink_restore(e.h, ZERO))
+        e.load_prompt(A)
+        e.save_to_disk("test")
+        e.release()
+        e.attach(e.open_handle())
+        t0 = time.time()
+        n = e.load_prompt(A + Y)
+        t_disk = time.time() - t0
+        disk_out = greedy(len(A) + len(Y), int(e.logits.argmax()))
+        e.tokens = A + Y + disk_out[:-1]  # what the engine processed (the server keeps this list as it generates)
+        print(f"disk: after a restart, A + Y read {n} tokens in {t_disk:.2f} s, continuing R {acc(disk_out):.0%}")
+        ok = ok and n == len(Y) and acc(disk_out) >= 0.8
+        # the conversation grows: the next save appends; another restart continues from the longer entry
+        Z = R[38 + a.gen:38 + a.gen + 29]
+        e.load_prompt(A + Y + want + Z[:1])  # the reply as the next prompt would carry it, plus a new turn
+        e.save_to_disk("test")
+        (ent,) = cache.entries.values()
+        print(f"disk: appended, the entry now holds {ent.p} tokens in {len(ent.segments)} segments")
+        e.release()
+        e.attach(e.open_handle())
+        n2 = e.load_prompt(A + Y + want + Z)
+        out2 = greedy(len(A + Y + want + Z), int(e.logits.argmax()))
+        want2 = R[38 + a.gen + len(Z):38 + 2 * a.gen + len(Z)]
+        acc2 = sum(x == y for x, y in zip(out2, want2)) / a.gen
+        print(f"disk: after a second restart, read {n2} tokens, continuing R {acc2:.0%}")
+        ok = ok and len(cache.entries) == 1 and ent.p == len(A + Y + want) + 1 and n2 == len(Z) - 1 and acc2 >= 0.8
+    finally:
+        e.cache = None
+        shutil.rmtree(root, ignore_errors=True)
     print("PASS" if ok else "FAIL")
     e.release()
     sys.exit(0 if ok else 1)

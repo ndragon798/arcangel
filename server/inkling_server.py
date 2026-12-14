@@ -109,6 +109,16 @@ class Engine:
         if hasattr(L, "ink_free_mb"):
             L.ink_free_mb.argtypes = [ctypes.c_void_p]
             L.ink_free_mb.restype = ctypes.c_int
+        if hasattr(L, "ink_kv_layout"):  # session cache on disk (server/session_cache.py)
+            vp = ctypes.c_void_p
+            L.ink_kv_layout.argtypes = [vp, ctypes.POINTER(ctypes.c_longlong)]
+            L.ink_rows_read.argtypes = [vp, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, vp]
+            L.ink_rows_write.argtypes = [vp, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, vp]
+            L.ink_state_save.argtypes = [vp, ctypes.c_int, vp]
+            L.ink_state_load.argtypes = [vp, ctypes.c_int, i32p, ctypes.c_int, vp]
+        self.cache = None  # a SessionCache, set by the Server when the session cache is on
+        self.layout = None  # ink_kv_layout, with the cache
+        self.checkpoint_tokens = 0
         # what reopening needs after a sleep (release / attach)
         self.model, self.chunk_arg, self.kv_bits = model, chunk, kv_bits
         self.dspark_path, self.dflash2_dir = dspark_path, dflash2_dir
@@ -220,6 +230,80 @@ class Engine:
             self.h = None
         self.tokens, self.stash, self.prompt_len = [], None, 0
 
+    # ----------------------------------------------------------------------------------------------
+    # session cache on disk (server/session_cache.py)
+    SNAP_DISK = 8  # the snapshot a conversation loaded from disk passes through
+    DISK_MIN_GAIN = 4096  # a saved conversation is loaded when it saves reading at least this many more tokens
+
+    def session_layout(self):
+        """The engine's layout for saved conversations (ink_kv_layout), or None where there is none."""
+        if self.h is None or not hasattr(self.lib, "ink_kv_layout"):
+            return None
+        out = (ctypes.c_longlong * 8)()
+        if self.lib.ink_kv_layout(self.h, out) < 0:
+            return None
+        return [int(v) for v in out]
+
+    def rows_read(self, p0, p1, b0, b1):
+        lay = self.layout
+        buf = np.empty((p1 - p0) * lay[2] + (b1 - b0) * lay[3], dtype=np.uint8)
+        self.check(self.lib.ink_rows_read(self.h, p0, p1, b0, b1, buf.ctypes.data_as(ctypes.c_void_p)))
+        return buf
+
+    def rows_write(self, p0, p1, b0, b1, buf):
+        if buf.nbytes != (p1 - p0) * self.layout[2] + (b1 - b0) * self.layout[3]:
+            raise ValueError("saved rows of the wrong size")
+        self.check(self.lib.ink_rows_write(self.h, p0, p1, b0, b1, ctypes.c_void_p(buf.ctypes.data)))
+
+    def state_save(self):
+        buf = np.empty(self.layout[5], dtype=np.uint8)
+        self.check(self.lib.ink_state_save(self.h, self.SNAP_PROMPT, buf.ctypes.data_as(ctypes.c_void_p)))
+        return buf
+
+    def state_load(self, snap_id, toks, buf):
+        t = np.ascontiguousarray(toks, dtype=np.int32)
+        self.check(self.lib.ink_state_load(self.h, snap_id, t.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), len(t),
+                                           ctypes.c_void_p(buf.ctypes.data)))
+
+    def save_to_disk(self, why):
+        """Save the live conversation (its prompt, up to the prompt snapshot) to the session cache. Never raises: a
+        failed save is logged and the conversation is simply not saved."""
+        if self.cache is None or self.h is None or self.prompt_len < self.cache.min_tokens:
+            return
+        try:
+            self.cache.save(self, np.asarray(self.tokens[:self.prompt_len], dtype=np.int32), why, self._card())
+        except Exception as e:
+            print(f"cache: {self._card()}saving a conversation to disk failed: {e}", flush=True)
+
+    def checkpoint(self):
+        """After a request: save the live conversation if it grew by checkpoint_tokens since its last save (a crash
+        then loses at most that much)."""
+        if self.cache is None or self.checkpoint_tokens <= 0 or self.prompt_len < self.cache.min_tokens:
+            return
+        if self.prompt_len - self.cache.committed(np.asarray(self.tokens[:self.prompt_len], dtype=np.int32)) >= self.checkpoint_tokens:
+            self.save_to_disk("checkpoint")
+
+    def _load_from_disk(self, e):
+        """Make saved conversation e live (rows, state, prompt snapshot). True on success; on failure the entry is
+        dropped and the engine is back at the empty state (the prompt is then read in full)."""
+        try:
+            self.cache.load(e, self, self.SNAP_DISK, self._card())
+            pos = self.check(self.lib.ink_restore(self.h, self.SNAP_DISK))
+            self.lib.ink_drop(self.h, self.SNAP_DISK)
+            if pos != e.p:
+                raise RuntimeError(f"restored {pos} tokens, expected {e.p}")
+            self.check(self.lib.ink_save(self.h, self.SNAP_PROMPT, pos))
+            self.tokens, self.prompt_len = e.tokens.tolist(), pos
+            self.prompt_logits = None
+            return True
+        except Exception as ex:
+            print(f"cache: {self._card()}loading a saved conversation failed: {ex}", flush=True)
+            self.cache.drop(e, f"could not be loaded ({ex})")
+            self.check(self.lib.ink_restore(self.h, self.SNAP_ZERO))
+            self.tokens, self.prompt_len = [], 0
+            self.prompt_logits = None
+            return False
+
     def check(self, rc):
         if rc < 0:
             raise RuntimeError("engine: " + self.lib.ink_error().decode())
@@ -319,6 +403,7 @@ class Engine:
     prompt_logits = None  # beside SNAP_PROMPT
     stash_logits: dict | None = None  # stash id -> logits
     device = None  # the card, in log lines, when there are several
+    cache = None  # the session cache on disk (SessionCache), when --session-cache is on
 
     @staticmethod
     def lcp(a, b):
@@ -329,6 +414,7 @@ class Engine:
         return i
 
     def _stash_active(self):
+        self.save_to_disk("switching conversations")  # on disk too, before it leaves the card
         if self.stash is None:
             self.stash, self.next_id = [], 10
         if self.prompt_len < self.STASH_MIN:
@@ -388,7 +474,17 @@ class Engine:
         exact = (best is not None and len(self.stash[best][1]) == best_l
                  and self.stash[best][0] in (self.stash_logits or {}))
         switch = best_l > lcp or (best_l == lcp == len(toks) and exact and lcp < len(self.tokens))
-        if switch and self.stash is not None and best_l >= self.STASH_MIN:
+        disk = None
+        if self.cache is not None and len(toks) > self.cache.min_tokens:
+            e = self.cache.lookup(np.asarray(toks, dtype=np.int32), self.n_ctx)
+            if e is not None and e.p >= max(lcp, best_l) + self.DISK_MIN_GAIN:
+                disk = e
+        if disk is not None:
+            # a saved conversation holds much more of this prompt: the live one goes to RAM (and disk), that one loads
+            self._stash_active()
+            self._trim_stash()
+            lcp = disk.p if self._load_from_disk(disk) else 0
+        elif switch and self.stash is not None and best_l >= self.STASH_MIN:
             # an earlier conversation fits better: stash the live one, bring that one back
             sid, ptoks = self.stash.pop(best)  # take it out first so stashing cannot evict it
             self._stash_active()
@@ -927,6 +1023,10 @@ class Metrics:
         "http_requests_total": ("counter", "HTTP responses, by method, path and status code.", None),
         "sleeps_total": ("counter", "Times the engines were closed after --sleep-idle-seconds without requests.", None),
         "wakes_total": ("counter", "Times a request opened the engines again after a sleep.", None),
+        "session_cache_saves_total": ("counter", "Conversations (or their new part) saved to the session cache on disk.", None),
+        "session_cache_written_bytes_total": ("counter", "Bytes written to the session cache (SSD wear).", None),
+        "session_cache_hits_total": ("counter", "Conversations loaded from the session cache instead of read again.", None),
+        "session_cache_load_seconds": ("histogram", "Time to load a conversation from the session cache.", SECONDS),
         "wake_seconds": ("histogram", "Time to open the engines again after a sleep (part of that request's time to first token).", SECONDS),
         "queue_wait_seconds": ("histogram", "Time a chat completion waited for an engine (for a free card with several).", SECONDS),
         "time_to_first_token_seconds": ("histogram", "From the request's arrival to its first generated token: queue wait plus prefill.", SECONDS),
@@ -1229,6 +1329,7 @@ class Server:
         self.stats = {"started": int(time.time()), "requests": 0, "prompt_tokens": 0, "completion_tokens": 0,
                       "gen_s": 0.0, "last": None, "last_at": None}
         self.metrics = Metrics(devices=[device_label(e) for e in self.engines])
+        self.cache = self.open_session_cache(args, lib)
         self.residency = threading.Condition()
         self.last_active = time.time()
 
@@ -1278,6 +1379,7 @@ class Server:
     def _sleep(self, idle):
         """Under residency: close every engine."""
         before = self.engines[0].free_mb()
+        self.save_all("going to sleep")
         for e in self.engines:
             e.release()
         self.asleep = True
@@ -1332,6 +1434,65 @@ class Server:
         t = threading.Thread(target=run, name="sleep-watchdog", daemon=True)
         t.start()
         return t
+
+    def open_session_cache(self, args, lib):
+        """--session-cache: the SessionCache the engines share (None when off or not possible here)."""
+        root = getattr(args, "session_cache", None)
+        if not root:
+            return None
+        if os.environ.get("ARCANGEL_TP", "") not in ("", "0", "1"):
+            print("cache: session cache: off with tensor parallel (ARCANGEL_TP)", flush=True)
+            return None
+        lay = self.engines[0].session_layout()
+        if lay is None:
+            print("cache: session cache: not available for this model (Qwen4 only for now)", flush=True)
+            return None
+        from session_cache import SessionCache, file_sha256, model_identity
+        t0 = time.time()
+        identity = {"layout": lay[:7], "model": model_identity(args.model), "library": file_sha256(lib)}
+        cache = SessionCache(root, float(args.session_cache_gb) * 2**30, args.session_cache_min_tokens, identity,
+                             metrics=self.metrics)
+        for e in self.engines:
+            el = e.session_layout()
+            if el is not None and el[:7] == lay[:7]:
+                e.cache, e.layout, e.checkpoint_tokens = cache, el, int(args.session_checkpoint_tokens)
+            else:
+                print(f"cache: {e._card()}session cache: off for this card (another K/V layout)", flush=True)
+        print(f"cache: session cache ready in {time.time() - t0:.1f} s (saving conversations of "
+              f"{args.session_cache_min_tokens}+ tokens; a checkpoint every {args.session_checkpoint_tokens} new tokens)",
+              flush=True)
+        return cache
+
+    def save_all(self, why):
+        """Save every card's live conversation to the session cache (the caller holds every engine)."""
+        if getattr(self, "cache", None) is None:
+            return
+        for e in self.engines:
+            e.save_to_disk(why)
+
+    def shutdown(self, wait_s=45.0):
+        """SIGTERM: take every engine (letting the running requests finish, up to wait_s), save the live
+        conversations to the session cache, and exit. Requests arriving meanwhile get 503."""
+        self.closing = True
+        deadline = time.time() + wait_s
+        got = False
+        try:
+            if self.pool is not None:
+                with self.pool:
+                    while any(self.busy) and time.time() < deadline:
+                        self.pool.wait(0.5)
+                    if not any(self.busy):
+                        self.busy = [True] * len(self.engines)
+                        got = True
+            else:
+                got = self.lock.acquire(timeout=max(0.0, deadline - time.time()))
+            if got and not self.asleep:
+                self.save_all("shutting down")
+            elif not got:
+                print("shutdown: a request still running; conversations not saved", flush=True)
+        finally:
+            print("shutdown: exiting", flush=True)
+            os._exit(0)
 
     def exit_if_broken(self):
         """The engine declares itself permanently broken ("tensor parallel: a shard failed earlier; restart
@@ -1627,6 +1788,9 @@ class Server:
             st["last_at"] = int(t2)
         if self.metrics is not None:
             self.metrics.request_done(timing, finish, arrived, t_first, t2, device=device_label(self.eng))
+        checkpoint = getattr(self.eng, "checkpoint", None)
+        if checkpoint is not None:
+            checkpoint()
         return {"finish": finish, "tool_calls": parser.tool_calls, "timing": timing}
 
 
@@ -1657,6 +1821,10 @@ def make_handler(server, metrics_only=False):
                  len(getattr(e, "stash", None) or []), lb) for lb, e, _, _ in cards]
         out.append((g + "sleeping", "1 while the engines are closed after --sleep-idle-seconds idle (the next chat completion "
                     "opens them again), else 0.", int(bool(getattr(server, "asleep", False))), {}))
+        cache = getattr(server, "cache", None)
+        if cache is not None:
+            out.append((g + "session_cache_bytes", "Bytes of conversations saved in the session cache.", cache.total_bytes(), {}))
+            out.append((g + "session_cache_entries", "Conversations saved in the session cache.", len(cache.entries), {}))
         out += [(g + "last_request_timestamp_seconds", "When the last chat completion finished (0: none yet).", mx.last_request_at or 0, {}),
                 ("process_start_time_seconds", "Start time of the process since the Unix epoch.", float(server.stats["started"]), {})]
         return out
@@ -1744,6 +1912,8 @@ def make_handler(server, metrics_only=False):
                     return self._json(400, {"error": {"message": "prompt must be a string"}})
                 ids = server.tok.encode(text, add_special_tokens=False).ids
                 return self._json(200, {"tokens": ids, "count": len(ids)})
+            if getattr(server, "closing", False):
+                return self._json(503, {"error": {"message": "the server is shutting down"}})
             cid = "chatcmpl-" + uuid.uuid4().hex[:24]
             created = int(time.time())
             stream = bool(body.get("stream"))
@@ -1916,6 +2086,19 @@ def main():
                     help="close the engines after this many seconds without chat completions, giving the card's VRAM "
                          "(and pinned host RAM) back; the next chat completion loads the model again first. "
                          "0: never (default: ARCANGEL_SLEEP_IDLE_SECONDS)")
+    ap.add_argument("--session-cache", default=os.environ.get("ARCANGEL_SESSION_CACHE") or None,
+                    help="directory to save conversations' engine state in, so they continue without being read again "
+                         "after a restart, a sleep, or when more are in use than fit in RAM (Qwen4; off when unset; "
+                         "default: ARCANGEL_SESSION_CACHE). The files hold the conversations: keep it private")
+    ap.add_argument("--session-cache-gb", type=float, default=float(os.environ.get("ARCANGEL_SESSION_CACHE_GB", "50") or 50),
+                    help="disk budget of the session cache; least recently used conversations go first (default 50)")
+    ap.add_argument("--session-cache-min-tokens", type=int,
+                    default=int(os.environ.get("ARCANGEL_SESSION_CACHE_MIN_TOKENS", "20000") or 20000),
+                    help="save only conversations at least this long (default 20000)")
+    ap.add_argument("--session-checkpoint-tokens", type=int,
+                    default=int(os.environ.get("ARCANGEL_SESSION_CHECKPOINT_TOKENS", "16384") or 16384),
+                    help="also save the live conversation after it grows this much (a crash loses at most that); "
+                         "0: only when switching, sleeping or stopping (default 16384)")
     args = ap.parse_args()
     parse_card_args(ap, args)
     server = Server(args)
@@ -1932,6 +2115,14 @@ def main():
         mhttpd = Quiet((mhost, args.metrics_port), make_handler(server, metrics_only=True))
         threading.Thread(target=mhttpd.serve_forever, name="metrics", daemon=True).start()
         print(f"metrics on http://{mhost}:{args.metrics_port}/metrics", flush=True)
+    import signal
+
+    def on_term(signum, frame):  # docker stop / systemctl stop: save the live conversations first (session cache)
+        print("shutdown: SIGTERM", flush=True)
+        threading.Thread(target=server.shutdown, name="shutdown", daemon=True).start()
+
+    if server.cache is not None:  # without it, SIGTERM keeps its default (exit at once)
+        signal.signal(signal.SIGTERM, on_term)
     if args.sleep_idle_seconds > 0:
         server.sleep_watchdog(args.sleep_idle_seconds)
         print(f"sleep: the engines close after {args.sleep_idle_seconds:g} s without requests", flush=True)

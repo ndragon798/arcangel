@@ -28,6 +28,7 @@ timings and how much of the context is in use. `GET /metrics` gives the same and
 | `ARCANGEL_GPU_SAMPLE` | `0` samples on the CPU (Python) instead of the GPU; the GPU is used for requests without `top_p` / `top_k` |
 | `ARCANGEL_EXPERT_CACHE_MB` | offload setup: VRAM for the cache of frequently used experts (default: what is free) |
 | `ARCANGEL_STASH_RAM_GB` | RAM for stashed conversations (default: a quarter of RAM) |
+| `ARCANGEL_SESSION_CACHE`, `ARCANGEL_SESSION_CACHE_GB` | Qwen4: a folder to save long conversations in, so they continue without being read again after a restart or a sleep, or when more are in use than fit in RAM (off by default; see [Session cache](#session-cache-on-disk)) |
 | `ARCANGEL_SLEEP_IDLE_SECONDS` | free the GPU memory after this many seconds without requests; the next request loads the model again (off by default; see [Sleeping when idle](#sleeping-when-idle)) |
 | `ARCANGEL_CHUNK` | prompt chunk in tokens (default: the largest that fits, 2048 on the Pro B70 and 1024 elsewhere; bigger reads prompts faster on big chips, at some VRAM) |
 | `ARCANGEL_DEVICE` | which GPU to use on multi-GPU machines (default: the one with the most memory) |
@@ -47,6 +48,39 @@ and stashed conversations are gone, so its prompt is read in full.
 as activity. If the model cannot be loaded again, for example because another program now uses the card's memory,
 the request gets a 503 and the server stays asleep. The next request tries again. `/stats` has `"sleeping": true`, and
 `/metrics` has `arcangel_sleeping`, `arcangel_sleeps_total`, `arcangel_wakes_total` and `arcangel_wake_seconds`.
+
+## Session cache on disk
+
+Qwen4. Set `ARCANGEL_SESSION_CACHE=/some/private/folder` (`--session-cache`) and the server saves the engine state of
+long conversations: their K/V cache, the attention indexer's keys and the model's recurrent state, about 13.4 KB a
+token with 8-bit K/V, so a 200k-token conversation takes ~2.7 GB. A conversation then continues from the files
+instead of being read again (minutes at long context):
+
+- after a restart of the server or the container,
+- after a sleep (`ARCANGEL_SLEEP_IDLE_SECONDS`),
+- when you come back to one of several conversations (the RAM stash keeps two).
+
+It saves a conversation when the server switches away from it, before a sleep, on a clean stop (SIGTERM: give
+Docker time, e.g. `stop_grace_period: 60s`), and every 16k new tokens (`ARCANGEL_SESSION_CHECKPOINT_TOKENS`) in case
+of a crash. A save only appends what is new since the last one. Only conversations of 20,000+ tokens are saved
+(`ARCANGEL_SESSION_CACHE_MIN_TOKENS`). `ARCANGEL_SESSION_CACHE_GB` (default 50) caps the folder, and the least
+recently used conversations go first.
+
+The files are your conversations (token ids decode back to the text): the folder is created private (0700); delete it
+to clear them. Saved conversations are used only by the same model file, K/V setting and engine build: anything else
+is deleted at start. In Docker, mount a writable folder owned by uid 10001 and point the variable at it:
+
+```yaml
+    environment:
+      - ARCANGEL_SESSION_CACHE=/cache
+    volumes:
+      - /home/me/arcangel-cache:/cache   # mkdir, then: sudo chown 10001:10001 /home/me/arcangel-cache
+    stop_grace_period: 60s
+```
+
+Logs: `cache: saved a conversation to disk (...)`, `cache: loaded a conversation from disk (...)`, `cache: evicted
+...`. Metrics: `session_cache_bytes`, `session_cache_entries`, `session_cache_saves_total`,
+`session_cache_written_bytes_total` (SSD writes), `session_cache_hits_total`, `session_cache_load_seconds`.
 
 ## Monitoring
 
@@ -80,6 +114,7 @@ are the cards' together. With one engine the label is there only when `ARCANGEL_
 | `prompt_tokens`, `completion_tokens` | histograms of request sizes |
 | `requests_running`, `requests_waiting` | gauges: the request generating now on each card (0 or 1) and those queued |
 | `context_used_tokens`, `context_size_tokens`, `stashed_conversations`, `kv_cache_bits` | gauges: each card's engine state |
+| `session_cache_bytes`, `session_cache_entries`, `session_cache_saves_total`, `session_cache_written_bytes_total`, `session_cache_hits_total`, `session_cache_load_seconds` | `ARCANGEL_SESSION_CACHE`: what it holds, the saves and bytes written, the loads and their times |
 | `sleeping`, `sleeps_total`, `wakes_total`, `wake_seconds` | `ARCANGEL_SLEEP_IDLE_SECONDS`: 1 while the engines are closed, the closes and reloads, a histogram of reload times |
 | `build_info{version,model}`, `last_request_timestamp_seconds`, `process_start_time_seconds` | the running server (the last without the prefix) |
 
