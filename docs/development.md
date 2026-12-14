@@ -47,6 +47,8 @@ tests/format_test.sh build $M ~/arcangel-format-test   # Q8_0 / Q5_K expert form
 the model onto the GPU. Server tests: `PYTHONPATH=server python -m pytest tests/test_spec_server.py`. On a card
 nothing else uses, `tests/sleep_cycle.py --model $M` closes and reopens the engine ten times (what
 `--sleep-idle-seconds` does) and fails if free VRAM drifts down, which would mean a leak on close.
+`tests/stash_qwen4.py --model $M` (Qwen4; `ARCANGEL_DEVICE`, `Q4_CACHE_SLOTS=32` keeps it small) checks conversation
+stashes: a stashed conversation overwritten by another and restored must continue exactly as the uninterrupted one.
 
 <details><summary>Repository layout</summary>
 

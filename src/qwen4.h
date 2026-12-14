@@ -115,6 +115,10 @@ public:
     virtual void save(int id) = 0;
     virtual int restore(int id) = 0;
     virtual void drop(int id) = 0;
+    // Conversation stashes (host RAM): snapshot src plus the K/V rows and indexer keys below its position, kept as dst;
+    // restore(dst) then brings the whole conversation back whatever ran since. stash_bytes_per_token: what that costs.
+    virtual void stash(int src, int dst) = 0;
+    virtual size_t stash_bytes_per_token() const = 0;
     virtual int restore_pos_probe() const = 0;
     virtual const Hp & hp() const = 0;
     virtual void reset() = 0;
@@ -179,6 +183,8 @@ public:
     void save(int id) override;
     int restore(int id) override;
     void drop(int id) override { snaps_.erase(id); }
+    void stash(int src, int dst) override;
+    size_t stash_bytes_per_token() const override;
     int restore_pos_probe() const override { return (int) toks_.size(); }  // the tokens the engine has processed
 
     // debugging: called with (name-layer, device pointer, floats) at each reference tensor (after a wait)
@@ -238,6 +244,11 @@ private:
         // the indexer's raw keys of the incomplete last block (the ring overwrites them once the sequence runs on
         // kring_ positions): [attention layer][pool] rows of idx_dim
         std::vector<float> ktail;
+        // stashes only (stash()): K then V rows [0, pos) of each attention layer, and its pooled keys [0, pos / pool).
+        // Shared, so copying a Snap is cheap; never written after stash() fills them.
+        std::shared_ptr<uint8_t[]> kv;
+        std::shared_ptr<float[]> kp;
+        bool full = false;
     };
     std::map<int, Snap> snaps_;
 

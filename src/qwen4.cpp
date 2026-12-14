@@ -3648,8 +3648,46 @@ void Engine::save(int id) {
             q_.memcpy(sn.ktail.data() + ((size_t) a * P + (t % P)) * ID, kr + (size_t) (t % kring_) * ID, ID * sizeof(float));
         ++a;
     }
+    sn.kv.reset();
+    sn.kp.reset();
+    sn.full = false;
     q_.wait();
     sn.toks = toks_;
+}
+
+size_t Engine::stash_bytes_per_token() const {
+    const Hp & h = m_.hp;
+    size_t na = 0;
+    for (uint8_t * k : kc_) na += k != nullptr;
+    return na * (2 * (size_t) h.n_head_kv * kv_rb(kv_bits_) + (size_t) h.idx_dim * sizeof(float) / h.idx_pool);
+}
+
+void Engine::stash(int src, int dst) {
+    const Hp & h = m_.hp;
+    auto it = snaps_.find(src);
+    if (it == snaps_.end()) throw std::runtime_error("qwen4: stash: no snapshot " + std::to_string(src));
+    Snap sn = it->second;  // the recurrent state (and, for a stash of a stash, its shared rows)
+    if (!sn.full) {
+        const size_t p = sn.toks.size(), rowb = (size_t) h.n_head_kv * kv_rb(kv_bits_);
+        const size_t ID = h.idx_dim, nb = p / h.idx_pool;
+        size_t na = 0;
+        for (uint8_t * k : kc_) na += k != nullptr;
+        sn.kv = std::shared_ptr<uint8_t[]>(new uint8_t[std::max<size_t>(1, na * 2 * p * rowb)]);
+        sn.kp = std::shared_ptr<float[]>(new float[std::max<size_t>(1, na * nb * ID)]);
+        size_t a = 0;
+        for (size_t il = 0; il < kc_.size(); ++il) {
+            if (!kc_[il]) continue;
+            if (p) {
+                q_.memcpy(sn.kv.get() + (2 * a) * p * rowb, kc_[il], p * rowb);
+                q_.memcpy(sn.kv.get() + (2 * a + 1) * p * rowb, vc_[il], p * rowb);
+            }
+            if (nb) q_.memcpy(sn.kp.get() + a * nb * ID, kpl_[il], nb * ID * sizeof(float));
+            ++a;
+        }
+        q_.wait();
+        sn.full = true;
+    }
+    snaps_[dst] = std::move(sn);
 }
 
 int Engine::restore(int id) {
@@ -3670,12 +3708,20 @@ int Engine::restore(int id) {
     if (pending_h_) q_.memcpy(pending_h_, sn.pending.data(), HD * sizeof(float));
     // the incomplete block's raw indexer keys back into the ring (save() kept them)
     const int P = h.idx_pool, ID = h.idx_dim, p = (int) sn.toks.size();
+    const size_t rowb = (size_t) h.n_head_kv * kv_rb(kv_bits_), nb = (size_t) p / P;
     size_t a = 0;
     for (size_t il = 0; il < kraw_.size(); ++il) {
         if (!kraw_[il]) continue;
         if (!sn.ktail.empty())
             for (int t = p - p % P; t < p; ++t)
                 q_.memcpy(kraw_[il] + (size_t) (t % kring_) * ID, sn.ktail.data() + (a * P + (t % P)) * ID, ID * sizeof(float));
+        if (sn.full) {  // a stashed conversation: its K/V rows and pooled keys too
+            if (p) {
+                q_.memcpy(kc_[il], sn.kv.get() + (2 * a) * p * rowb, (size_t) p * rowb);
+                q_.memcpy(vc_[il], sn.kv.get() + (2 * a + 1) * p * rowb, (size_t) p * rowb);
+            }
+            if (nb) q_.memcpy(kpl_[il], sn.kp.get() + a * nb * ID, nb * ID * sizeof(float));
+        }
         ++a;
     }
     q_.wait();

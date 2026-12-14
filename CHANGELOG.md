@@ -16,6 +16,11 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## Unreleased (nightly)
 
+- **Qwen4: conversation stashes.** Switching between two long conversations no longer re-reads the other one from
+  scratch (a 160k-token conversation: ~160 s on a B50). As with Inkling, the server keeps up to three conversations in
+  host RAM: their K/V rows, the indexer's pooled keys and the recurrent state (C API `ink_stash`; ~13.4 KB a token
+  with 8-bit K/V, `--stash-ram-gb` / `ARCANGEL_STASH_RAM_GB` sets the budget). Qwen4 snapshots now also keep the
+  indexer's raw keys of the unfinished last block, which the key ring overwrote once a reply ran past one prompt chunk.
 - **Sleep when idle:** `ARCANGEL_SLEEP_IDLE_SECONDS` (`--sleep-idle-seconds`), like llama.cpp's flag. After that
   many seconds without a chat completion the engines close, giving the card's VRAM (and pinned host RAM) back. The
   next chat completion loads the model again first (a 503 if it cannot). `/health`, `/stats`, `/metrics`,

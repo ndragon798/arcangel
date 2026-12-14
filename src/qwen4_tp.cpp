@@ -199,6 +199,9 @@ void TpPair::save(int id) {
 int TpPair::restore(int id) {
     return both([&](int i) { return eng_[i]->restore(id); });
 }
+void TpPair::stash(int src, int dst) {
+    both([&](int i) { eng_[i]->stash(src, dst); });
+}
 void TpPair::drop(int id) {
     both([&](int i) { eng_[i]->drop(id); });
 }

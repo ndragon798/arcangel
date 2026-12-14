@@ -541,7 +541,10 @@ int ink_restore(void * hp, int id) {
 int ink_stash(void * hp, int src, int dst) {
     return guarded([&] {
         auto * h = (Handle *) hp;
-        if (h->q4) throw std::runtime_error("qwen4: stashing conversations is not implemented");
+        if (h->q4) {
+            h->q4->stash(src, dst);
+            return 0;
+        }
         auto it = h->snaps.find(src);
         if (it == h->snaps.end() || it->second.pos < 0) return -1;
         if (h->tp) {
@@ -580,6 +583,11 @@ int ink_stash(void * hp, int src, int dst) {
     });
 }
 
+// host RAM a stashed conversation takes per token (Qwen4; 0: the caller's own estimate, Inkling)
+long long ink_stash_bytes_per_token(void * hp) {
+    auto * h = (Handle *) hp;
+    return h && h->q4 ? (long long) h->q4->stash_bytes_per_token() : 0;
+}
 int ink_drop(void * hp, int id) {
     return guarded([&] {
         auto * h = (Handle *) hp;

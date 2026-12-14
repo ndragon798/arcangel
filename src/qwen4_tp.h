@@ -46,6 +46,10 @@ public:
     void save(int id) override;
     int restore(int id) override;
     void drop(int id) override;
+    void stash(int src, int dst) override;
+    size_t stash_bytes_per_token() const override {
+        return eng_[0]->stash_bytes_per_token() + eng_[1]->stash_bytes_per_token();
+    }
     int restore_pos_probe() const override { return eng_[0]->restore_pos_probe(); }
     const Hp & hp() const override { return eng_[0]->hp(); }
     void reset() override;
