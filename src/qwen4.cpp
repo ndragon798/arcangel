@@ -3635,6 +3635,19 @@ void Engine::save(int id) {
     }
     q_.memcpy(sn.ple.data(), ple_hist_, np * sizeof(float));
     if (pending_h_) q_.memcpy(sn.pending.data(), pending_h_, HD * sizeof(float));
+    // the incomplete block's raw indexer keys, from the ring (restore() puts them back: a block completed after a
+    // restore pools the right keys even when the ring has moved on since)
+    const int P = h.idx_pool, ID = h.idx_dim, p = (int) toks_.size();
+    int na = 0;
+    for (float * kr : kraw_) na += kr != nullptr;
+    sn.ktail.resize((size_t) na * P * ID);
+    int a = 0;
+    for (float * kr : kraw_) {
+        if (!kr) continue;
+        for (int t = p - p % P; t < p; ++t)
+            q_.memcpy(sn.ktail.data() + ((size_t) a * P + (t % P)) * ID, kr + (size_t) (t % kring_) * ID, ID * sizeof(float));
+        ++a;
+    }
     q_.wait();
     sn.toks = toks_;
 }
@@ -3655,6 +3668,16 @@ int Engine::restore(int id) {
     }
     q_.memcpy(ple_hist_, sn.ple.data(), np * sizeof(float));
     if (pending_h_) q_.memcpy(pending_h_, sn.pending.data(), HD * sizeof(float));
+    // the incomplete block's raw indexer keys back into the ring (save() kept them)
+    const int P = h.idx_pool, ID = h.idx_dim, p = (int) sn.toks.size();
+    size_t a = 0;
+    for (size_t il = 0; il < kraw_.size(); ++il) {
+        if (!kraw_[il]) continue;
+        if (!sn.ktail.empty())
+            for (int t = p - p % P; t < p; ++t)
+                q_.memcpy(kraw_[il] + (size_t) (t % kring_) * ID, sn.ktail.data() + (a * P + (t % P)) * ID, ID * sizeof(float));
+        ++a;
+    }
     q_.wait();
     toks_ = sn.toks;
     catch_n_ = 0;

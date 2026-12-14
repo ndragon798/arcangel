@@ -235,6 +235,9 @@ private:
     struct Snap {
         std::vector<float> ssm, conv, ple, pending;
         std::vector<int32_t> toks;
+        // the indexer's raw keys of the incomplete last block (the ring overwrites them once the sequence runs on
+        // kring_ positions): [attention layer][pool] rows of idx_dim
+        std::vector<float> ktail;
     };
     std::map<int, Snap> snaps_;
 
