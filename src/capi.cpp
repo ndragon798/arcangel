@@ -583,6 +583,53 @@ int ink_stash(void * hp, int src, int dst) {
     });
 }
 
+// Session cache on disk (Qwen4; server/session_cache.py). ink_kv_layout fills out[8] = {format, attention layers,
+// bytes of one token's K and V (all layers), bytes of one pooled indexer block (all layers), pool, bytes of the
+// recurrent state blob, kv_bits, n_ctx}; -1 (ink_error) where there is no session cache (Inkling, tensor parallel).
+int ink_kv_layout(void * hp, long long * out) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (!h->q4) throw std::runtime_error("session cache: Qwen4 models only");
+        int64_t o[8];
+        h->q4->kv_layout(o);
+        for (int i = 0; i < 8; ++i) out[i] = (long long) o[i];
+        return 0;
+    });
+}
+// the live sequence's K/V rows [p0, p1) and pooled blocks [b0, b1) to dst, [layer][K rows | V rows | pooled]
+int ink_rows_read(void * hp, int p0, int p1, int b0, int b1, void * dst) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (!h->q4) throw std::runtime_error("session cache: Qwen4 models only");
+        h->q4->rows_read(p0, p1, b0, b1, dst);
+        return 0;
+    });
+}
+int ink_rows_write(void * hp, int p0, int p1, int b0, int b1, const void * src) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (!h->q4) throw std::runtime_error("session cache: Qwen4 models only");
+        h->q4->rows_write(p0, p1, b0, b1, src);
+        return 0;
+    });
+}
+// snapshot `id`'s recurrent state as one blob (ink_kv_layout out[5] bytes), and back into snapshot `id` with its tokens
+int ink_state_save(void * hp, int id, void * dst) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (!h->q4) throw std::runtime_error("session cache: Qwen4 models only");
+        h->q4->state_save(id, dst);
+        return 0;
+    });
+}
+int ink_state_load(void * hp, int id, const int32_t * toks, int n, const void * src) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (!h->q4) throw std::runtime_error("session cache: Qwen4 models only");
+        h->q4->state_load(id, toks, n, src);
+        return 0;
+    });
+}
 // host RAM a stashed conversation takes per token (Qwen4; 0: the caller's own estimate, Inkling)
 long long ink_stash_bytes_per_token(void * hp) {
     auto * h = (Handle *) hp;
