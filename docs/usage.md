@@ -28,10 +28,25 @@ timings and how much of the context is in use. `GET /metrics` gives the same and
 | `ARCANGEL_GPU_SAMPLE` | `0` samples on the CPU (Python) instead of the GPU; the GPU is used for requests without `top_p` / `top_k` |
 | `ARCANGEL_EXPERT_CACHE_MB` | offload setup: VRAM for the cache of frequently used experts (default: what is free) |
 | `ARCANGEL_STASH_RAM_GB` | RAM for stashed conversations (default: a quarter of RAM) |
+| `ARCANGEL_SLEEP_IDLE_SECONDS` | free the GPU memory after this many seconds without requests; the next request loads the model again (off by default; see [Sleeping when idle](#sleeping-when-idle)) |
 | `ARCANGEL_CHUNK` | prompt chunk in tokens (default: the largest that fits, 2048 on the Pro B70 and 1024 elsewhere; bigger reads prompts faster on big chips, at some VRAM) |
 | `ARCANGEL_DEVICE` | which GPU to use on multi-GPU machines (default: the one with the most memory) |
 | `ARCANGEL_TP`, `ARCANGEL_TP_DEVS` | **experimental**: `ARCANGEL_TP=2` splits the model across two cards (the two discrete cards with the most memory, or `ARCANGEL_TP_DEVS=0,1`); see [Two cards](usage.md#two-cards-experimental) |
 | `ARCANGEL_DEVICES` | **experimental**, Qwen4: one engine on each listed card (e.g. `1,0`, the main card first), two requests at once, one copy of the experts in RAM; `ARCANGEL_CTX` / `ARCANGEL_KV_BITS` take one value or one a card; see [Two cards, two requests at once](#two-cards-two-requests-at-once-experimental-qwen4) |
+
+## Sleeping when idle
+
+`ARCANGEL_SLEEP_IDLE_SECONDS=600` (`--sleep-idle-seconds 600`), like llama.cpp's `--sleep-idle-seconds`: after ten
+minutes without a chat completion the server closes its engines. The model, the K/V cache and the draft models leave
+the card, and with an offload setup or several cards the experts' pinned copy leaves RAM too. The server keeps
+listening. The next chat completion loads the model again before it starts. That takes about as long as the
+service's start (the model file is usually still in the page cache), so that answer starts later. The prompt cache
+and stashed conversations are gone, so its prompt is read in full.
+
+`/health`, `/stats`, `/metrics`, `/v1/models` and `/tokenize` answer while asleep without waking it, and do not count
+as activity. If the model cannot be loaded again, for example because another program now uses the card's memory,
+the request gets a 503 and the server stays asleep. The next request tries again. `/stats` has `"sleeping": true`, and
+`/metrics` has `arcangel_sleeping`, `arcangel_sleeps_total`, `arcangel_wakes_total` and `arcangel_wake_seconds`.
 
 ## Monitoring
 
@@ -65,6 +80,7 @@ are the cards' together. With one engine the label is there only when `ARCANGEL_
 | `prompt_tokens`, `completion_tokens` | histograms of request sizes |
 | `requests_running`, `requests_waiting` | gauges: the request generating now on each card (0 or 1) and those queued |
 | `context_used_tokens`, `context_size_tokens`, `stashed_conversations`, `kv_cache_bits` | gauges: each card's engine state |
+| `sleeping`, `sleeps_total`, `wakes_total`, `wake_seconds` | `ARCANGEL_SLEEP_IDLE_SECONDS`: 1 while the engines are closed, the closes and reloads, a histogram of reload times |
 | `build_info{version,model}`, `last_request_timestamp_seconds`, `process_start_time_seconds` | the running server (the last without the prefix) |
 
 Useful queries:

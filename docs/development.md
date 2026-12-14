@@ -44,7 +44,9 @@ tests/format_test.sh build $M ~/arcangel-format-test   # Q8_0 / Q5_K expert form
 ```
 
 `ref-dump` must stay CPU-only (`devices={nullptr}`, `op_offload=false`), so it never loads a second copy of
-the model onto the GPU. Server tests: `PYTHONPATH=server python -m pytest tests/test_spec_server.py`.
+the model onto the GPU. Server tests: `PYTHONPATH=server python -m pytest tests/test_spec_server.py`. On a card
+nothing else uses, `tests/sleep_cycle.py --model $M` closes and reopens the engine ten times (what
+`--sleep-idle-seconds` does) and fails if free VRAM drifts down, which would mean a leak on close.
 
 <details><summary>Repository layout</summary>
 

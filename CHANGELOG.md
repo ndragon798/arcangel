@@ -16,6 +16,10 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## Unreleased (nightly)
 
+- **Sleep when idle:** `ARCANGEL_SLEEP_IDLE_SECONDS` (`--sleep-idle-seconds`), like llama.cpp's flag. After that
+  many seconds without a chat completion the engines close, giving the card's VRAM (and pinned host RAM) back. The
+  next chat completion loads the model again first (a 503 if it cannot). `/health`, `/stats`, `/metrics`,
+  `/v1/models` and `/tokenize` answer without waking it. Off by default.
 - **Metrics by card:** with several cards (`ARCANGEL_DEVICES`), the per-request metrics and the engine gauges carry a
   `device` label (the card that ran the request), so Grafana can show each card's speed, requests and context. The
   gauges were summed over the cards before (`context_size_tokens` read 360448 for 256k + 96k), and

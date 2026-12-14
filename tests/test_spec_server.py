@@ -1056,3 +1056,141 @@ def test_a_request_waiting_for_a_card_gives_up_when_its_client_leaves(stream):
             s.release_card(1)
             httpd.shutdown()
             worker.join()
+
+# --------------------------------------------------------------------------------------------------
+# --sleep-idle-seconds: the engines close when idle and open again on the next chat completion
+
+def make_sleepy(eng, fail_open=None, delay=0.0):
+    """Give a MockEngine Engine's sleep surface: release / open_handle / attach / free_mb, counting calls.
+    fail_open: a list; while it holds True, open_handle raises (another program took the card)."""
+    eng.h = "h0"
+    eng.counts = {"release": 0, "open": 0, "attach": 0}
+
+    def release():
+        eng.counts["release"] += 1
+        eng.h = None
+        eng.tokens, eng.stash, eng.prompt_len = [], None, 0
+
+    def open_handle():
+        eng.counts["open"] += 1
+        time.sleep(delay)
+        if fail_open and fail_open[0]:
+            raise RuntimeError("engine: out of device memory")
+        return f"h{eng.counts['open']}"
+
+    def attach(h):
+        eng.counts["attach"] += 1
+        eng.h = h
+
+    eng.release, eng.open_handle, eng.attach = release, open_handle, attach
+    eng.free_mb = lambda: None
+    return eng
+
+
+def make_sleepy_server(eng):
+    import threading
+    tok = StubTokenizer({}, make_specials())
+    s = make_server(eng, tok)
+    s.tok.encode = lambda p, add_special_tokens=False: SimpleNamespace(ids=[1, 3, 10])
+    s.args.name, s.args.kv_bits = "test-model", 8
+    s.version, s.lock, s.stats_lock, s.metrics = "9.9.9", threading.Lock(), threading.Lock(), srv.Metrics()
+    s.residency = threading.Condition()
+    s.last_active = 100.0
+    s.model_info = {"id": "test-model", "object": "model"}
+    return s
+
+
+def test_sleep_after_idle_and_not_while_a_request_runs():
+    eng = make_sleepy(MockEngine(400, 512, lambda seq: 6))
+    s = make_sleepy_server(eng)
+    eng.tokens = [1, 2, 3]
+    assert not s.maybe_sleep(30, now=120.0)  # 20 s idle: too soon
+    with s.resident():  # a request running (or queued) holds the engines however long it takes
+        assert not s.maybe_sleep(30, now=1e9)
+    s.last_active = 100.0
+    assert s.maybe_sleep(30, now=131.0)
+    assert s.asleep and eng.counts["release"] == 1 and eng.h is None and eng.tokens == []
+    assert not s.maybe_sleep(30, now=1e9)  # already asleep: nothing more to close
+    assert eng.counts["release"] == 1
+    assert parse_metrics(s.metrics.render())["arcangel_sleeps_total"] == 1
+
+
+def test_wake_once_for_concurrent_requests():
+    import threading
+    eng = make_sleepy(MockEngine(400, 512, lambda seq: 6), delay=0.2)
+    s = make_sleepy_server(eng)
+    s.maybe_sleep(1, now=1e9)
+    seen = []
+
+    def req():
+        with s.resident():
+            seen.append(eng.h)
+
+    ts = [threading.Thread(target=req) for _ in range(3)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(5)
+    assert eng.counts["open"] == eng.counts["attach"] == 1
+    assert seen == ["h1"] * 3 and not s.asleep and s.active == 0
+    m = parse_metrics(s.metrics.render())
+    assert m["arcangel_wakes_total"] == 1 and m["arcangel_wake_seconds_count"] == 1
+
+
+def test_sleep_and_wake_over_http():
+    import json
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    fail = [False]
+    eng = make_sleepy(MockEngine(400, 512, lambda seq: 6), fail_open=fail)
+    s = make_sleepy_server(eng)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(s))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    chat = lambda: urllib.request.urlopen(urllib.request.Request(
+        base + "/v1/chat/completions", data=json.dumps({"messages": [], "temperature": 0}).encode()), timeout=5)
+    try:
+        assert s.maybe_sleep(1, now=1e9)
+        # these do not wake the server
+        assert urllib.request.urlopen(base + "/health").status == 200
+        assert json.load(urllib.request.urlopen(base + "/stats"))["sleeping"] is True
+        assert parse_metrics(urllib.request.urlopen(base + "/metrics").read().decode())["arcangel_sleeping"] == 1
+        assert urllib.request.urlopen(base + "/v1/models").status == 200
+        assert eng.counts["open"] == 0 and s.asleep
+        # the card is taken meanwhile: 503, still asleep, and the next request tries again
+        fail[0] = True
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            chat()
+        with exc.value as r:
+            assert r.code == 503 and b"could not be loaded again" in r.read()
+        assert s.asleep and s.active == 0
+        fail[0] = False
+        assert chat().status == 200
+        assert not s.asleep and eng.counts["attach"] == 1
+        m = parse_metrics(urllib.request.urlopen(base + "/metrics").read().decode())
+    finally:
+        httpd.shutdown()
+    assert m["arcangel_sleeping"] == 0
+    assert m['arcangel_requests_total{finish="error"}'] == 1
+    assert m['arcangel_requests_total{finish="stop"}'] == 1
+
+
+def test_cards_wake_together(monkeypatch):
+    tok = StubTokenizer({}, make_specials())
+    e0, e1 = (make_sleepy(MockEngine(400, 512, lambda seq: 6)) for _ in range(2))
+    s = make_pool_server([e0, e1], tok)
+    s.residency, s.last_active, s.lib_path = srv.threading.Condition(), 0.0, "lib.so"
+    reopened = []
+    monkeypatch.setattr(srv, "reopen_shared_engines", lambda lib, engines: reopened.append((lib, engines)) or
+                        [e.attach(f"s{i}") for i, e in enumerate(engines)])
+    assert s.maybe_sleep(1, now=10.0)
+    assert e0.h is None and e1.h is None
+    s.busy = [True, False]  # stale state must not survive a wake
+    with s.resident():
+        assert (e0.h, e1.h) == ("s0", "s1")
+        assert s.busy == [False, False]
+    assert reopened == [("lib.so", [e0, e1])]
+    assert e0.counts["open"] == 0  # the cards open together (ink_open_shared), never one by one

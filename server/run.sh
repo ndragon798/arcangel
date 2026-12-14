@@ -52,4 +52,6 @@ esac
 for v in ARCANGEL_TP ARCANGEL_TP_DEVS ARCANGEL_TP_P2P; do [ -n "${!v}" ] && export "$v"; done
 [ -n "$ARCANGEL_DEVICE" ] && export ARCANGEL_DEVICE  # one GPU, in Level Zero numbering (src/device.cpp)
 [ -n "$ARCANGEL_STASH_RAM_GB" ] && args+=(--stash-ram-gb "$ARCANGEL_STASH_RAM_GB")
+# close the engines (VRAM back to the system) after this many idle seconds; the next request reloads the model
+[ -n "$ARCANGEL_SLEEP_IDLE_SECONDS" ] && args+=(--sleep-idle-seconds "$ARCANGEL_SLEEP_IDLE_SECONDS")
 exec "$here/.venv/bin/python" -u "$here/inkling_server.py" "${args[@]}" "$@"
