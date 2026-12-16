@@ -117,6 +117,12 @@ file, fsync, rename). A writer thread was considered and left out. Measured on a
 tokens takes 0.3 / 0.4 s, and an append plus the state ~0.05 s. Deltas are small, so a background queue would add
 ordering and crash cases for little gain.
 
+**Forks.** Agents fork a long conversation for one reply (a summary, say) and go on with the original. On a switch or
+a checkpoint, another version of a saved or stashed conversation is not saved until it has 16,384 tokens of its own
+(`Engine._split`): it would be written in full, or take over the original's entry. A fork that also leaves RAM is read
+again from the last saved point before it left the original, if there is one. Before a sleep or a shutdown the live
+conversation is always saved.
+
 A conversation is saved only if its prompt has at least `--session-cache-min-tokens` tokens (default 20,000). Title
 and summary requests stay out.
 

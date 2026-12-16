@@ -65,7 +65,8 @@ instead of being read again (minutes at long context):
 It saves a conversation when the server switches away from it, before a sleep, on a clean stop (SIGTERM: give
 Docker time, e.g. `stop_grace_period: 60s`), and every 16k new tokens (`ARCANGEL_SESSION_CHECKPOINT_TOKENS`) in case
 of a crash. A save only appends what is new since the last one. Only conversations of 20,000+ tokens are saved
-(`ARCANGEL_SESSION_CACHE_MIN_TOKENS`). `ARCANGEL_SESSION_CACHE_GB` (default 50) caps the folder, and the least
+(`ARCANGEL_SESSION_CACHE_MIN_TOKENS`), and a second version of a saved conversation (an agent's fork for a summary,
+say) only once it has 16,384 tokens of its own. `ARCANGEL_SESSION_CACHE_GB` (default 50) caps the folder, and the least
 recently used conversations go first.
 
 The files are your conversations (token ids decode back to the text): the folder is created private (0700); delete it

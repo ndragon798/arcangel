@@ -988,6 +988,66 @@ def test_a_prompt_given_up_on_and_sent_again_comes_from_disk_without_stashes(tmp
     assert e.reuse_source == "disk"
 
 
+def _saved(e):
+    return sorted(x.p for x in e.cache.entries.values())
+
+
+def test_a_fork_for_one_reply_is_not_saved_again(tmp_path):
+    # 2026-12-16 20:21: a fork of a saved conversation, one long reply, then the original goes on
+    e = _disk_engine(tmp_path)
+    e.checkpoint_tokens = e.SPLIT_MIN = 2000
+    main = list(range(1000, 11000))
+    for p in (main, main + [1] * 2500):
+        _load(e, p)
+        e.checkpoint()
+    main = main + [1] * 2500
+    fork = main[:-3] + [7] * 700
+    _load(e, fork)
+    _generate(e, 400)
+    e.checkpoint()
+    assert _saved(e) == [len(main)]
+    main = main + [2] * 900
+    _load(e, main)  # switches away from the fork
+    _load(e, [5, 6, 7])
+    assert _saved(e) == [len(main)]  # the original's new part is added to its own files
+    assert _load(e, fork + [8]) == 1  # the fork is still in RAM
+    grown = fork + [8] * 1500
+    _load(e, grown)
+    e.checkpoint()
+    assert _saved(e) == sorted([len(main), len(grown)])  # a conversation of its own by now
+
+
+def test_a_fork_does_not_take_over_the_original_s_files(tmp_path):
+    # 2026-12-16 21:42: the original had grown since its last save, so the fork continued the saved copy too
+    e = _disk_engine(tmp_path)
+    e.checkpoint_tokens = e.SPLIT_MIN = 2000
+    saved = list(range(1000, 11000))
+    _load(e, saved)
+    e.checkpoint()
+    main = saved + [1] * 800
+    _load(e, main)
+    _generate(e)
+    _load(e, main[:-3] + [7] * 700)  # from disk
+    e.checkpoint()
+    main = main + [2] * 300
+    _load(e, main)  # back to the original, from RAM
+    assert _saved(e) == [len(saved)]
+    main = main + [3] * 2000
+    _load(e, main)
+    e.checkpoint()
+    assert _saved(e) == [len(main)]
+
+
+def test_a_fork_is_saved_before_a_sleep(tmp_path):
+    e = _disk_engine(tmp_path)
+    main = list(range(1000, 11000))
+    _load(e, main)
+    e.save_to_disk("checkpoint")
+    _load(e, main[:-3] + [7] * 20)
+    e.save_to_disk("going to sleep")  # its RAM copy is about to go, and it is the one in use
+    assert len(_saved(e)) == 2
+
+
 def test_a_full_read_of_a_held_prompt_counts_as_a_miss(tmp_path):
     e = _disk_engine(tmp_path)
     p = list(range(1000, 11000))

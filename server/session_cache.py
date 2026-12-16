@@ -213,6 +213,17 @@ class SessionCache:
         e = self._base(toks)
         return e.p if e is not None else 0
 
+    def shared(self, toks):
+        """The most tokens any saved conversation shares with the start of toks."""
+        best = 0
+        with self.lock:
+            for e in self.entries.values():
+                n = min(e.p, len(toks))
+                if n > best:
+                    d = np.flatnonzero(e.tokens[:n] != toks[:n])
+                    best = max(best, int(d[0]) if len(d) else n)
+        return best
+
     def _base(self, toks):
         with self.lock:
             for e in sorted(self.entries.values(), key=lambda e: -e.p):

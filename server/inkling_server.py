@@ -235,6 +235,7 @@ class Engine:
     # ----------------------------------------------------------------------------------------------
     # session cache on disk (server/session_cache.py)
     SNAP_DISK = 8  # the snapshot a conversation loaded from disk passes through
+    SPLIT_MIN = 16384  # another version of a saved conversation is saved once it has this many tokens of its own
     DISK_MIN_GAIN = 4096  # a saved conversation is loaded when it saves reading at least this many more tokens
 
     def session_layout(self):
@@ -267,17 +268,38 @@ class Engine:
         self.check(self.lib.ink_state_load(self.h, snap_id, t.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), len(t),
                                            ctypes.c_void_p(buf.ctypes.data)))
 
-    def save_to_disk(self, why):
+    def save_to_disk(self, why, split_min=0, restoring=None):
         """Save the live conversation (its prompt, up to the prompt snapshot) to the session cache. Never raises: a
-        failed save is logged and the conversation is simply not saved."""
+        failed save is logged and the conversation is simply not saved. split_min: not while it is another version of
+        a saved or stashed conversation with fewer than this many tokens of its own (see _split). restoring: the
+        prompt of a stash about to be brought back, already out of the list."""
         if self.cache is None or self.h is None or self.prompt_len < self.cache.min_tokens:
             return
         try:
-            self.cache.save(self, np.asarray(self.tokens[:self.prompt_len], dtype=np.int32), why, self._card())
+            toks = np.asarray(self.tokens[:self.prompt_len], dtype=np.int32)
+            if split_min and self._split(toks, split_min, restoring):
+                return
+            self.cache.save(self, toks, why, self._card())
         except Exception as e:
             print(f"cache: {self._card()}saving a conversation to disk failed: {e}", flush=True)
             if self.cache.metrics is not None:
                 self.cache.metrics.inc("session_cache_errors_total", op="save")
+
+    def _split(self, toks, split_min, restoring=None):
+        """True when the live conversation (toks) left another version of itself fewer than split_min tokens ago, and
+        nothing on disk is its own yet. Agents fork a long conversation for one reply (a summary, say) and go on with
+        the original: saving the fork would write all of it again (~2 GB at 160k tokens), or add it to the original's
+        files, so that the original is the one written again."""
+        saved = self.cache.committed(toks)
+        if not saved:
+            s = self.cache.shared(toks)
+            if s >= self.cache.min_tokens and len(toks) - s < split_min:
+                return True
+        for p in [p for _, p in self.stash or []] + ([restoring] if restoring else []):
+            s = self.lcp(p, self.tokens[:len(toks)])
+            if s < min(len(p), len(toks)) and s >= max(saved, self.cache.min_tokens) and len(toks) - s < split_min:
+                return True
+        return False
 
     def checkpoint(self):
         """After a request: save the live conversation if it grew by checkpoint_tokens since its last save (a crash
@@ -285,7 +307,7 @@ class Engine:
         if self.cache is None or self.checkpoint_tokens <= 0 or self.prompt_len < self.cache.min_tokens:
             return
         if self.prompt_len - self.cache.committed(np.asarray(self.tokens[:self.prompt_len], dtype=np.int32)) >= self.checkpoint_tokens:
-            self.save_to_disk("checkpoint")
+            self.save_to_disk("checkpoint", self.SPLIT_MIN)
 
     def _load_from_disk(self, e):
         """Make saved conversation e live (rows, state, prompt snapshot). True on success; on failure the entry is
@@ -420,9 +442,10 @@ class Engine:
             i += 1
         return i
 
-    def _stash_active(self, save=True):
+    def _stash_active(self, save=True, restoring=None):
         if save:
-            self.save_to_disk("switching conversations")  # on disk too, before it leaves the card
+            # on disk too, before it leaves the card
+            self.save_to_disk("switching conversations", self.SPLIT_MIN, restoring)
         if self.stash is None:
             self.stash, self.next_id = [], 10
         if self.prompt_len < self.STASH_MIN:
@@ -543,7 +566,7 @@ class Engine:
         elif switch and best_at >= self.STASH_MIN:
             # an earlier conversation fits better: stash the live one, bring that one back
             sid, ptoks = self.stash.pop(best)  # take it out first so stashing cannot evict it
-            self._stash_active()
+            self._stash_active(restoring=ptoks)
             self.stash.append((sid, ptoks))  # most recently used last
             self._trim_stash(keep=1)  # it is restored next
             t_sw = time.time()
