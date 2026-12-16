@@ -5,7 +5,8 @@ One directory per conversation under the cache root (named by a 32-hex uuid; not
   meta.json       the committed state: identity, p (tokens), segments of rows.bin, the state file; replaced atomically
   tokens.bin      int32 tokens [0, p), appended
   rows.bin        K/V rows and pooled indexer blocks, appended in segments [p0, p1) x [b0, b1) (engine blob layout)
-  state-<p>.bin   the recurrent state at p (one per commit; the previous one is removed after the commit)
+  state-<p>.bin   the recurrent state at p, and the one of the commit before it (rows and tokens below that p are the
+                  same files): when the last tokens of a prompt change, the conversation goes on from there
 A save appends only what the conversation gained since its last save (rows never change once written), writes the
 new state file, then meta.json last: a crash leaves the previous commit, and the next scan cuts what is beyond it.
 
@@ -55,12 +56,22 @@ class CacheNotWritable(OSError):
 
 
 class Entry:
-    __slots__ = ("id", "dir", "tokens", "p", "segments", "state_file", "nbytes", "last_used", "created")
+    __slots__ = ("id", "dir", "tokens", "p", "segments", "state_file", "nbytes", "last_used", "created", "prev")
 
-    def __init__(self, id_, dir_, tokens, p, segments, state_file, nbytes, last_used, created):
+    def __init__(self, id_, dir_, tokens, p, segments, state_file, nbytes, last_used, created, prev=None):
         self.id, self.dir, self.tokens, self.p = id_, dir_, tokens, p
         self.segments, self.state_file, self.nbytes = segments, state_file, nbytes
         self.last_used, self.created = last_used, created
+        self.prev = prev  # (p, state file) of the commit before this one, or None
+
+    def before(self):
+        """This conversation as its previous commit left it (to load, not to index), or None."""
+        if self.prev is None:
+            return None
+        p, sf = self.prev
+        segs = [s for s in self.segments if s[1] <= p]  # a save's segments start where the one before it ended
+        nbytes = self.nbytes - 4 * (self.p - p) - sum(s[5] for s in self.segments[len(segs):])
+        return Entry(self.id, self.dir, self.tokens[:p], p, segs, sf, nbytes, self.last_used, self.created)
 
 
 def _fsync_dir(d):
@@ -159,14 +170,21 @@ class SessionCache:
                     raise ValueError("files shorter than their commit")
                 if (d / sf).stat().st_size != self.state_bytes:
                     raise ValueError("state file of the wrong size")
+                prev = meta.get("prev")
+                if prev is not None:
+                    prev = (int(prev[0]), str(prev[1]))
+                    f = d / prev[1]
+                    if not (0 < prev[0] < p and f.is_file() and f.stat().st_size == self.state_bytes):
+                        prev = None  # the last commit is whole without it
                 _truncate(d / "tokens.bin", 4 * p)  # anything past the commit is a save that never finished
                 _truncate(d / "rows.bin", rows_len)
                 for f in d.iterdir():
-                    if f.name not in ("meta.json", "tokens.bin", "rows.bin", sf):
+                    if f.name not in ("meta.json", "tokens.bin", "rows.bin", sf, prev and prev[1]):
                         f.unlink()
                 toks = np.fromfile(d / "tokens.bin", dtype=np.int32, count=p)
-                self.entries[d.name] = Entry(d.name, d, toks, p, segs, sf, rows_len + 4 * p + self.state_bytes,
-                                             float(meta.get("last_used", 0)), float(meta.get("created", 0)))
+                self.entries[d.name] = Entry(d.name, d, toks, p, segs, sf,
+                                             rows_len + 4 * p + self.state_bytes * (1 if prev is None else 2),
+                                             float(meta.get("last_used", 0)), float(meta.get("created", 0)), prev)
             except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as e:
                 dropped.append(f"{d.name[:8]} ({e})")
                 shutil.rmtree(d, ignore_errors=True)
@@ -181,14 +199,14 @@ class SessionCache:
 
     def lookup(self, toks, n_ctx):
         """The saved conversation to continue `toks` from: the longest whose tokens are all a prefix of toks (and
-        shorter than it, so something is left to read), within n_ctx. toks: int32 array."""
+        shorter than it, so something is left to read), within n_ctx; as its last commit or the one before left it
+        (Entry.before). toks: int32 array."""
         with self.lock:
-            best = None
-            for e in sorted(self.entries.values(), key=lambda e: -e.p):
+            points = [e for x in self.entries.values() for e in (x, x.before()) if e is not None]
+            for e in sorted(points, key=lambda e: -e.p):
                 if e.p < len(toks) and e.p < n_ctx and np.array_equal(e.tokens, toks[:e.p]):
-                    best = e
-                    break
-            return best
+                    return e
+            return None
 
     def committed(self, toks):
         """Tokens of toks already saved (the longest entry that is a prefix of toks, or 0)."""
@@ -224,6 +242,7 @@ class SessionCache:
             segs = [] if new else [list(s) for s in base.segments]
             off = sum(s[5] for s in segs)
             created = time.time() if new else base.created
+            prev = None if new else (base.p, base.state_file)
             if new:
                 d.mkdir(mode=0o700)
             written = 0
@@ -253,7 +272,7 @@ class SessionCache:
                 written += self.state_bytes + 4 * (plen - p0)
                 now = time.time()
                 meta = {"file_format": FILE_FORMAT, "identity": self.identity, "p": plen, "segments": segs,
-                        "state_file": sf, "created": created, "last_used": now}
+                        "state_file": sf, "prev": prev, "created": created, "last_used": now}
                 _write_atomic(d / "meta.json", json.dumps(meta).encode())
                 _fsync_dir(d)
                 for path in (d / "rows.bin", d / "tokens.bin"):
@@ -265,13 +284,14 @@ class SessionCache:
                     _truncate(d / "rows.bin", sum(s[5] for s in base.segments))
                     _truncate(d / "tokens.bin", 4 * base.p)
                     for f in d.iterdir():
-                        if f.name.endswith(".tmp") or (f.name.startswith("state-") and f.name != base.state_file):
+                        if f.name.endswith(".tmp") or (f.name.startswith("state-") and
+                                                       f.name not in (base.state_file, base.prev and base.prev[1])):
                             f.unlink(missing_ok=True)
                 raise
-            if not new and base.state_file != sf:
-                (d / base.state_file).unlink(missing_ok=True)
+            if not new and base.prev is not None:
+                (d / base.prev[1]).unlink(missing_ok=True)
             self.entries[id_] = Entry(id_, d, np.ascontiguousarray(toks, dtype=np.int32).copy(), plen, segs, sf,
-                                      off + 4 * plen + self.state_bytes, now, created)
+                                      off + 4 * plen + self.state_bytes * (1 if new else 2), now, created, prev)
             dt = time.time() - t0
             what = f"+{plen - p0} tokens, now {plen}" if not new else f"{plen} tokens, new"
             self.log(f"cache: {card}saved a conversation to disk ({what}; {written / 2**20:.0f} MB, {dt:.2f} s"
@@ -300,6 +320,8 @@ class SessionCache:
             eng.state_load(snap_id, e.tokens, state)
             dt = time.time() - t0
             e.last_used = time.time()
+            if e.id in self.entries:
+                self.entries[e.id].last_used = e.last_used  # e may be its previous commit (Entry.before)
             try:
                 meta = json.loads((e.dir / "meta.json").read_text())
                 meta["last_used"] = e.last_used

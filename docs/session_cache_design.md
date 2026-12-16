@@ -84,6 +84,8 @@ int ink_state_load(void * h, int snap_id, const int32_t * toks, int n, const voi
 - `tokens.bin`: int32, appended. Only the first `p` tokens count; anything beyond is the tail of a save that never
   committed.
 - `rows.bin`: segments appended. A segment past the committed list is ignored and truncated on load.
+- As built, the state of the commit before the last is kept too (`state-<p>.bin`, ~65 MB; `prev` in `meta.json`). Its
+  rows and tokens are the start of the same files, so a prompt whose last tokens changed can go on from there.
 - `state.bin`: the recurrent state at `state_p`, replaced through a temp file and `rename`. A save writes the rows
   and the state first and `meta.json` last, so `p == state_p` always holds for a committed save.
 - The directory is mode 0700 and the files 0600. They contain the conversations: token ids decode straight back to

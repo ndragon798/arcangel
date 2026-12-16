@@ -401,7 +401,7 @@ class Engine:
     # Whole conversations stashed in host RAM (full KV up to their prompt end), so a short unrelated request
     # (opencode's titles and summaries) does not cost the main conversation a full re-read.
     STASH_MIN = 1024  # only conversations with prompts at least this long are worth stashing
-    STASH_MAX = 3  # a long prompt, its follow-up and an edit stay cached between short requests (RAM budget permitting)
+    STASH_MAX = 6  # three conversations with the previous copy of each (see _outdated), RAM budget permitting
     stash: list | None = None  # [(id, prompt tokens)], made on first stash (see _stash_active)
     prompt_len = 0
     # The snapshots hold the engine state at a prompt's end but not the logits there, which the first sampled token
@@ -470,8 +470,7 @@ class Engine:
 
     def _trim_stash(self, keep=0):
         """Keep at most STASH_MAX stashes and within the host RAM budget; never drops the newest `keep` entries.
-        Outdated copies go first (another stash continues them: the same conversation, some turns later), so they do
-        not push another conversation out; then the oldest."""
+        Outdated copies go first, so they do not push another conversation out; then the oldest."""
         if not self.stash:
             return
         while len(self.stash) > keep and (len(self.stash) > self.STASH_MAX or
@@ -490,9 +489,12 @@ class Engine:
                   f"{self._stash_note()}", flush=True)
 
     def _outdated(self, i):
-        """True when another stash holds all of stash i's prompt and more."""
-        p = self.stash[i][1]
-        return any(len(q) > len(p) and q[:len(p)] == p for _, q in self.stash)
+        """True when stash i is an older copy of a conversation that is also stashed at two later points. The latest copy
+        before the newest is not outdated: when the newest one's last tokens change (a request the client gave up on
+        and sent again a little different, say), only that one can still be resumed."""
+        def later(p):
+            return [q for _, q in self.stash if len(q) > len(p) and q[:len(p)] == p]
+        return any(later(q) for q in later(self.stash[i][1]))
 
     @staticmethod
     def _resume(shared, plen, n, logits):
@@ -1088,8 +1090,8 @@ class Metrics:
                                        "prompt changed before the point their state was kept at.", None),
         "stashes_total": ("counter", "Conversations stashed in RAM when the card switched away from them.", None),
         "stash_restores_total": ("counter", "Switches back to a conversation stashed in RAM.", None),
-        "stash_drops_total": ("counter", "Stashed conversations dropped: an outdated copy of one stashed again later "
-                              "(outdated), over the RAM budget (--stash-ram-gb) or over the count (three a card).", None),
+        "stash_drops_total": ("counter", "Stashed conversations dropped: an outdated copy of one stashed again twice "
+                              "since (outdated), over the RAM budget (--stash-ram-gb) or over the count (six a card).", None),
         "stash_restore_seconds": ("histogram", "Time to bring a stashed conversation back from RAM.", SECONDS),
         "session_cache_misses_total": ("counter", "Long prompts (session cache minimum) with 4,096+ tokens to read that "
                                        "neither the card, a RAM stash nor the session cache could save.", None),

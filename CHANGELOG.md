@@ -27,14 +27,16 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   drops by reason, restore time) and the session cache's saves, loads, misses, evictions and errors.
 - **A long prompt whose last part changed no longer reads everything again** when an older stash or the session cache
   holds a copy that ends before the change (a 160k-token conversation: ~165 s). The server compared how many tokens
-  each copy shares, and the live conversation always shared the most, though its state cannot be rewound. When the
-  stashes are full, outdated copies of a conversation now go before other conversations. New metric
+  each copy shares, and the live conversation always shared the most, though its state cannot be rewound. The RAM
+  stash now keeps up to six copies (was three; `ARCANGEL_STASH_RAM_GB` still caps it) and, when full, drops a
+  conversation's copies older than its last two first. The session cache keeps the states of a conversation's last
+  two saves (~65 MB more each). New metric
   `prompt_reread_tokens_total`; `stash_drops_total` has `reason="outdated"`.
 - **Stashing when two conversations share a long start:** a conversation is now stashed whenever switching would lose
   1,024+ of its tokens. Before, two agent sessions with the same long system prompt never stashed each other. The log
   now says when a conversation is stashed, switched back to (with the restore time) or dropped.
 - **Qwen4: conversation stashes.** Switching between two long conversations no longer re-reads the other one from
-  scratch (a 160k-token conversation: ~160 s on a B50). As with Inkling, the server keeps up to three conversations in
+  scratch (a 160k-token conversation: ~160 s on a B50). As with Inkling, the server keeps conversations in
   host RAM: their K/V rows, the indexer's pooled keys and the recurrent state (C API `ink_stash`; ~13.4 KB a token
   with 8-bit K/V, `--stash-ram-gb` / `ARCANGEL_STASH_RAM_GB` sets the budget). Qwen4 snapshots now also keep the
   indexer's raw keys of the unfinished last block, which the key ring overwrote once a reply ran past one prompt chunk.

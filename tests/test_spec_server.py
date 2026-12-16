@@ -956,6 +956,38 @@ def test_a_prompt_changed_near_its_end_goes_on_from_disk(tmp_path):
     assert _load(e, live) == 0  # and the one it replaced is still in RAM
 
 
+def _given_up_and_sent_again(e):
+    """2026-12-16 19:27: two conversations take turns beside an idle third; the client gives up on a request of one (its
+    prompt is read and stashed), and after a turn of the other sends it again with the last tokens changed. Returns the
+    tokens read then."""
+    a, b = list(range(1000, 11000)), list(range(20000, 30000))
+    for p in (list(range(40000, 50000)), a, b):
+        _load(e, p)
+    for turn in range(5):
+        a, b = a + [turn + 1] * 300, b + [turn + 1] * 300
+        for p in (a, b):
+            assert _load(e, p) == 300
+            _generate(e)
+    given_up = a + list(range(500, 800))
+    assert _load(e, given_up) == 300
+    assert _load(e, b + [9] * 300) == 300
+    return _load(e, given_up[:-20] + [7] * 100)
+
+
+def test_a_prompt_given_up_on_and_sent_again_is_not_read_in_full():
+    e = _bare_engine()
+    assert _given_up_and_sent_again(e) == 380  # from the copy before the one given up on
+    assert e.reuse_source == "stash"
+
+
+def test_a_prompt_given_up_on_and_sent_again_comes_from_disk_without_stashes(tmp_path):
+    e = _disk_engine(tmp_path)
+    e.stash_budget = 0
+    e.DISK_MIN_GAIN = 1
+    assert _given_up_and_sent_again(e) == 380
+    assert e.reuse_source == "disk"
+
+
 def test_a_full_read_of_a_held_prompt_counts_as_a_miss(tmp_path):
     e = _disk_engine(tmp_path)
     p = list(range(1000, 11000))

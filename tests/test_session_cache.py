@@ -105,11 +105,46 @@ def test_append_writes_only_the_new_part(tmp_path):
     assert c.save(a, t2) == 0  # nothing new
     e = next(iter(c.entries.values()))
     assert e.p == 5003 and [s[0] for s in e.segments][:1] == [0]
-    assert len(list(e.dir.glob("state-*.bin"))) == 1  # the previous state file is gone
+    assert sorted(f.name for f in e.dir.glob("state-*.bin")) == ["state-3001.bin", "state-5003.bin"]
     b = MockEngine()
     c.load(c.lookup(np.concatenate([t2, [5]]).astype(np.int32), 1 << 16), b, 8)
     assert np.array_equal(b.rows[:5003], a.rows[:5003])
     assert np.array_equal(b.blocks[:5003 // POOL], a.blocks[:5003 // POOL])  # incl. the block straddling 3001
+
+
+def test_the_commit_before_the_last_can_be_continued(tmp_path):
+    c, _ = make(tmp_path)
+    a = MockEngine()
+    t = toks_of(6000)
+    states = {}
+    for n in (3001, 4002, 5003):
+        a.fill(t[:n], 1)
+        c.save(a, t[:n])
+        states[n] = a.state.copy()
+    e = next(iter(c.entries.values()))
+    assert sorted(f.name for f in e.dir.glob("state-*.bin")) == ["state-4002.bin", "state-5003.bin"]  # the last two
+    on_disk = sum(f.stat().st_size for f in e.dir.iterdir() if f.name != "meta.json")
+    assert e.nbytes == on_disk
+    changed = np.concatenate([t[:4990], [5] * 30]).astype(np.int32)  # leaves the conversation before its last commit
+    for cache in (c, make(tmp_path)[0]):  # in this process, and after a restart
+        got = cache.lookup(changed, 1 << 16)
+        assert got.p == 4002 and cache.lookup(np.append(t[:5003], 5).astype(np.int32), 1 << 16).p == 5003
+        assert next(iter(cache.entries.values())).nbytes == on_disk
+        b = MockEngine()
+        cache.load(got, b, 8)
+        assert np.array_equal(b.rows[:4002], a.rows[:4002]) and not b.rows[4002:].any()
+        assert np.array_equal(b.blocks[:4002 // POOL], a.blocks[:4002 // POOL])
+        assert np.array_equal(b.state, states[4002]) and len(b.loaded[1]) == 4002
+        assert next(iter(cache.entries.values())).last_used == got.last_used
+    # a save that fails keeps both
+    a.state_save = lambda: (_ for _ in ()).throw(RuntimeError("engine gone"))
+    with pytest.raises(RuntimeError):
+        c.save(a, t)
+    assert c.lookup(changed, 1 << 16).p == 4002
+    assert sorted(f.name for f in e.dir.glob("state-*.bin")) == ["state-4002.bin", "state-5003.bin"]
+    (e.dir / "state-4002.bin").unlink()  # lost: the last commit is still good
+    c3, _ = make(tmp_path)
+    assert c3.lookup(changed, 1 << 16) is None and next(iter(c3.entries.values())).p == 5003
 
 
 def test_divergence_makes_a_new_entry_and_lookup_takes_the_longest_prefix(tmp_path):
