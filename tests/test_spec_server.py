@@ -872,6 +872,100 @@ def test_the_bench_order_keeps_every_long_prompt_cached():
             assert read == {"code": 3, "edit": 0, "follow": 0, "long": 0, "short": 3}
 
 
+def _generate(e, n=5):
+    e.tokens = e.tokens + [42] * n
+    e.read = list(e.tokens)
+
+
+def test_a_prompt_changed_near_its_end_goes_on_from_an_older_stash():
+    # the live conversation shares more of the prompt, but its state is kept past the change and cannot be rewound
+    e = _bare_engine()
+    old = list(range(1000, 4000))
+    assert _load(e, old) == len(old)
+    assert _load(e, [5, 6, 7]) == 3  # stashes old
+    live = old + list(range(5000, 5500))
+    assert _load(e, live) == 500
+    _generate(e)
+    assert _load(e, live[:-10] + [9] * 20) == 510  # from old's stash, not all 3,510
+    assert e.reuse_source == "stash" and e.reread == 490
+
+
+def test_a_stash_that_cannot_be_resumed_is_not_brought_back():
+    e = _bare_engine()
+    a = list(range(1000, 4000))
+    assert _load(e, a) == len(a)
+    assert _load(e, [5, 6, 7]) == 3  # stashes a
+    changed = a[:-10] + [9] * 20
+    assert _load(e, changed) == len(changed)
+    assert e.reuse_source is None and e.reread == len(a) - 10
+    assert [p for _, p in e.stash] == [a]  # still there for a itself
+    _generate(e)
+    assert _load(e, a + [1]) == 1
+
+
+def test_outdated_stashes_go_before_other_conversations():
+    e = _bare_engine()
+    e.metrics = srv.Metrics()
+    idle = list(range(50000, 52000))
+    a, b = list(range(1000, 3000)), list(range(10000, 12000))
+    for p in (idle, a, b):
+        assert _load(e, p) == len(p)
+    for turn in range(6):  # two conversations take turns and grow; the idle one is the least recently used throughout
+        a, b = a + [turn] * 30, b + [turn] * 30
+        assert _load(e, a) == 30
+        assert _load(e, b) == 30
+    assert _load(e, idle + [1]) == 1
+    m = parse_metrics(e.metrics.render())
+    assert m['arcangel_stash_drops_total{reason="outdated"}'] > 0
+    assert m['arcangel_stash_drops_total{reason="count"}'] == 0
+
+
+def _disk_engine(tmp_path):
+    """_bare_engine with a real session cache; saving and loading its rows and state are stubbed."""
+    import session_cache as sc
+    e = _bare_engine()
+    e.layout = [1, 2, 4, 4, 4, 8, 8]
+    e.rows_read = lambda p0, p1, b0, b1: np.zeros((p1 - p0) * 4 + (b1 - b0) * 4, np.uint8)
+    e.rows_write = lambda p0, p1, b0, b1, buf: None
+    e.state_save = lambda: np.zeros(8, np.uint8)
+    e.state_load = lambda snap, toks, buf: e.lib.seq.__setitem__(snap, [int(t) for t in toks])
+    e.metrics = srv.Metrics()
+    e.cache = sc.SessionCache(tmp_path / "cache", 1 << 30, 5000, {"layout": e.layout}, metrics=e.metrics,
+                              log=lambda s: None)
+    return e
+
+
+def test_a_prompt_changed_near_its_end_goes_on_from_disk(tmp_path):
+    # 2026-12-16: a 160k conversation whose last tokens changed was read in full (~165 s) beside a saved copy 5k tokens
+    # shorter, because the live one shared more tokens, although its state could not be rewound
+    e = _disk_engine(tmp_path)
+    saved = list(range(1000, 11000))
+    assert _load(e, saved) == len(saved)
+    e.save_to_disk("checkpoint")
+    live = saved + list(range(20000, 20600))
+    assert _load(e, live) == 600
+    _generate(e)
+    changed = live[:-10] + [9] * 20
+    # stashing the live one must not move the saved state past the point to load
+    assert _load(e, changed) == len(changed) - len(saved)
+    assert e.reuse_source == "disk" and e.reread == 590
+    m = parse_metrics(e.metrics.render())
+    assert m["arcangel_session_cache_hits_total"] == 1
+    assert m['arcangel_session_cache_errors_total{op="load"}'] == 0
+    _generate(e)
+    assert _load(e, live) == 0  # and the one it replaced is still in RAM
+
+
+def test_a_full_read_of_a_held_prompt_counts_as_a_miss(tmp_path):
+    e = _disk_engine(tmp_path)
+    p = list(range(1000, 11000))
+    assert _load(e, p) == len(p)
+    changed = p[:-10] + [9] * 20
+    assert _load(e, changed) == len(changed)  # nothing saved, no stash: no state to go on from
+    assert e.reread == len(p) - 10
+    assert parse_metrics(e.metrics.render())["arcangel_session_cache_misses_total"] == 2
+
+
 # several cards in one process (--devices): one engine a card, requests side by side
 
 def make_pool_server(engines, tok, max_tokens=40):
@@ -1215,8 +1309,10 @@ def test_metrics_cache_series_exist_from_the_start():
     for dev in ("0", "1"):
         for src in ("live", "stash", "disk"):
             assert s[f'arcangel_prompt_reused_tokens_total{{device="{dev}",source="{src}"}}'] == 0
+        assert s[f'arcangel_prompt_reread_tokens_total{{device="{dev}"}}'] == 0
         assert s[f'arcangel_stashes_total{{device="{dev}"}}'] == 0
-        assert s[f'arcangel_stash_drops_total{{device="{dev}",reason="budget"}}'] == 0
+        for why in ("budget", "count", "outdated"):
+            assert s[f'arcangel_stash_drops_total{{device="{dev}",reason="{why}"}}'] == 0
         assert s[f'arcangel_stash_restore_seconds_count{{device="{dev}"}}'] == 0
     assert s['arcangel_session_cache_errors_total{op="save"}'] == 0
     assert s["arcangel_session_cache_misses_total"] == 0
@@ -1253,11 +1349,13 @@ def test_metrics_reused_tokens_by_source():
     def load(toks):  # report 3 of the 5 tokens as brought back from a RAM stash
         real(toks)
         eng.reuse_source = "stash"
+        eng.reread = 2
         return 2
     eng.load_prompt = load
     s.generate({"messages": [], "temperature": 0.0}, lambda k, v: None)
     m = parse_metrics(s.metrics.render())
     assert m['arcangel_prompt_reused_tokens_total{source="stash"}'] == 3
+    assert m['arcangel_prompt_reread_tokens_total'] == 2
     assert m['arcangel_prompt_reused_tokens_total{source="disk"}'] == 0
 
 

@@ -125,11 +125,14 @@ same choice. The best disk candidate is the entry with the largest `p` where `pr
 `p < n_ctx`. Only a whole entry counts, because the recurrent state exists only at `p`. Agent conversations are
 append-only, so the usual case is the whole entry.
 
-The disk entry wins if its `p` exceeds both the live lcp and the best RAM stash by at least 4096 tokens. Loading
-costs ~1 s per 200k tokens; reading 4096 tokens costs ~4 s.
+The disk entry wins if its `p` exceeds the point both the live conversation and the best RAM stash can go on from by
+at least 4096 tokens. Loading costs ~1 s per 200k tokens; reading 4096 tokens costs ~4 s. That point is not the lcp:
+when the prompt changes before the live prompt snapshot, the live conversation can save nothing, however much it
+shares (`Engine._resume`).
 
 Loading a disk entry:
-1. Stash the live conversation in RAM and flush it, as for a switch.
+1. Stash the live conversation in RAM and flush it, as for a switch. Not flushed when it continues this same entry: the
+   append would replace the state at `p` that is about to be loaded.
 2. `np.memmap` `rows.bin`, and call `ink_rows_write` per segment straight from the mapping (no extra RAM copy).
 3. `ink_state_load` into a free snapshot id, `ink_restore`, then `ink_save(SNAP_PROMPT)`.
 4. Set `tokens`, `prompt_len` and `disk_id` (the entry this live conversation continues) on the Engine.

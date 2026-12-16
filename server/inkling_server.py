@@ -408,6 +408,7 @@ class Engine:
     # needs: a copy is kept beside each, so a request that is exactly a snapshotted prompt reads nothing again.
     prompt_logits = None  # beside SNAP_PROMPT
     stash_logits: dict | None = None  # stash id -> logits
+    reread = 0  # tokens the last load_prompt read again although the card or a stash held them
     device = None  # the card, in log lines, when there are several
     cache = None  # the session cache on disk (SessionCache), when --session-cache is on
 
@@ -419,8 +420,9 @@ class Engine:
             i += 1
         return i
 
-    def _stash_active(self):
-        self.save_to_disk("switching conversations")  # on disk too, before it leaves the card
+    def _stash_active(self, save=True):
+        if save:
+            self.save_to_disk("switching conversations")  # on disk too, before it leaves the card
         if self.stash is None:
             self.stash, self.next_id = [], 10
         if self.prompt_len < self.STASH_MIN:
@@ -467,55 +469,76 @@ class Engine:
         return f"{len(self.stash or [])} stashed, {used / 2**30:.2f} of {self.stash_budget / 2**30:.1f} GiB"
 
     def _trim_stash(self, keep=0):
-        """Keep at most STASH_MAX stashes and within the host RAM budget (oldest go first); never drops the
-        newest `keep` entries."""
+        """Keep at most STASH_MAX stashes and within the host RAM budget; never drops the newest `keep` entries.
+        Outdated copies go first (another stash continues them: the same conversation, some turns later), so they do
+        not push another conversation out; then the oldest."""
         if not self.stash:
             return
         while len(self.stash) > keep and (len(self.stash) > self.STASH_MAX or
                               sum(len(p) for _, p in self.stash) * self.stash_bpt > self.stash_budget):
-            old, p = self.stash.pop(0)
+            i = next((i for i in range(len(self.stash) - keep) if self._outdated(i)), None)
+            outdated = i is not None
+            old, p = self.stash.pop(i if outdated else 0)
             self.lib.ink_drop(self.h, old)
             if self.stash_logits:
                 self.stash_logits.pop(old, None)
             over_count = len(self.stash) >= self.STASH_MAX
             why = "more than " + str(self.STASH_MAX) if over_count else "over the RAM budget"
-            self._count("stash_drops_total", reason="count" if over_count else "budget")
-            print(f"cache: {self._card()}dropped the oldest stashed conversation ({len(p)} tokens, {why}); "
+            self._count("stash_drops_total", reason="outdated" if outdated else "count" if over_count else "budget")
+            what = "an outdated copy of a" if outdated else "the oldest"
+            print(f"cache: {self._card()}dropped {what} stashed conversation ({len(p)} tokens, {why}); "
                   f"{self._stash_note()}", flush=True)
+
+    def _outdated(self, i):
+        """True when another stash holds all of stash i's prompt and more."""
+        p = self.stash[i][1]
+        return any(len(q) > len(p) and q[:len(p)] == p for _, q in self.stash)
+
+    @staticmethod
+    def _resume(shared, plen, n, logits):
+        """Where a prompt of n tokens can go on from the state at a prompt's end (plen tokens, of which it shares the
+        first `shared`): plen or, when that end is not inside the new prompt, 0. The recurrent state cannot be rewound,
+        so sharing all but the last few tokens is worth nothing. At the very end only with the logits kept there."""
+        return plen if 0 < plen <= shared and (plen < n or (plen == n and logits)) else 0
 
     def load_prompt(self, toks):
         """Bring the engine to the state after `toks`, reusing what it holds. Returns tokens processed."""
         if len(toks) >= self.n_ctx:
             raise ValueError(f"prompt of {len(toks)} tokens does not fit the {self.n_ctx}-token context")
         lcp = self.lcp(self.tokens, toks)
-        best, best_l = None, 0
+        # What each state saves is where reading can go on from it, not how much it shares (see _resume): the live
+        # conversation goes on from its last token, or from its prompt snapshot; a stash from its prompt's end.
+        if lcp == len(self.tokens) and lcp < len(toks):
+            live = lcp
+        else:
+            live = self._resume(lcp, self.prompt_len, len(toks), self.prompt_logits is not None)
+        best, best_at, shared = None, 0, lcp
         for i, (sid, ptoks) in enumerate(self.stash or []):
             l = self.lcp(ptoks, toks)
-            if l > best_l:
-                best, best_l = i, l
-        # A stashed conversation is worth restoring when it shares more than the live state. It is also worth it when
-        # the request is a strict prefix of the live tokens (the 86k prompt after its 86k+22 follow-up, say): the live
-        # prompt snapshot lies past the request's end and cannot be rewound, so only the exact stashed prompt can avoid
-        # reading the whole prefix again. Without this the longer live conversation shadows its own stashed prefix.
-        exact = (best is not None and len(self.stash[best][1]) == best_l
-                 and self.stash[best][0] in (self.stash_logits or {}))
-        switch = best_l > lcp or (best_l == lcp == len(toks) and exact and lcp < len(self.tokens))
+            shared = max(shared, l)
+            at = self._resume(l, len(ptoks), len(toks), sid in (self.stash_logits or {}))
+            if at > best_at:
+                best, best_at = i, at
+        switch = best_at > live
+        held = max(live, best_at)
         disk = None
         source = "live"
         if self.cache is not None and len(toks) > self.cache.min_tokens:
             e = self.cache.lookup(np.asarray(toks, dtype=np.int32), self.n_ctx)
-            if e is not None and e.p >= max(lcp, best_l) + self.DISK_MIN_GAIN:
+            if e is not None and e.p >= held + self.DISK_MIN_GAIN:
                 disk = e
-            elif len(toks) - max(lcp, best_l) >= self.DISK_MIN_GAIN and self.cache.metrics is not None:
+            elif len(toks) - held >= self.DISK_MIN_GAIN and self.cache.metrics is not None:
                 # a long prompt mostly read again: neither the card, RAM nor disk held it
                 self.cache.metrics.inc("session_cache_misses_total")
         if disk is not None:
-            # a saved conversation holds much more of this prompt: the live one goes to RAM (and disk), that one loads
-            self._stash_active()
+            # a saved conversation holds much more of this prompt: the live one goes to RAM (and disk), that one loads.
+            # Not to disk when it continues the saved one itself (the new prompt left it near its end): that save would
+            # move the saved state past the point to load.
+            self._stash_active(save=self.lcp(self.tokens[:self.prompt_len], disk.tokens.tolist()) < disk.p)
             self._trim_stash()
             lcp = disk.p if self._load_from_disk(disk) else 0
             source = "disk"
-        elif switch and self.stash is not None and best_l >= self.STASH_MIN:
+        elif switch and best_at >= self.STASH_MIN:
             # an earlier conversation fits better: stash the live one, bring that one back
             sid, ptoks = self.stash.pop(best)  # take it out first so stashing cannot evict it
             self._stash_active()
@@ -551,6 +574,7 @@ class Engine:
                 self.check(self.lib.ink_restore(self.h, self.SNAP_ZERO))
                 start = 0
         self.reuse_source = source if start > 0 else None
+        self.reread = max(0, shared - start)  # held on the card or in RAM, but with no state to go on from
         if start < len(toks):
             self.prefill(toks[start:], start)
             self.prompt_logits = self.logits.copy()
@@ -1060,13 +1084,15 @@ class Metrics:
         "wakes_total": ("counter", "Times a request opened the engines again after a sleep.", None),
         "prompt_reused_tokens_total": ("counter", "Prompt tokens not read again, by where their state came from: live (the card "
                                        "held it), stash (a conversation stashed in RAM), disk (the session cache).", None),
+        "prompt_reread_tokens_total": ("counter", "Prompt tokens read again although the card or a RAM stash held them: the "
+                                       "prompt changed before the point their state was kept at.", None),
         "stashes_total": ("counter", "Conversations stashed in RAM when the card switched away from them.", None),
         "stash_restores_total": ("counter", "Switches back to a conversation stashed in RAM.", None),
-        "stash_drops_total": ("counter", "Stashed conversations dropped before use: over the RAM budget (--stash-ram-gb) or "
-                              "over the count (two a card).", None),
+        "stash_drops_total": ("counter", "Stashed conversations dropped: an outdated copy of one stashed again later "
+                              "(outdated), over the RAM budget (--stash-ram-gb) or over the count (three a card).", None),
         "stash_restore_seconds": ("histogram", "Time to bring a stashed conversation back from RAM.", SECONDS),
-        "session_cache_misses_total": ("counter", "Long prompts (session cache minimum) read again mostly from scratch: "
-                                       "neither the card, a RAM stash nor the session cache held them.", None),
+        "session_cache_misses_total": ("counter", "Long prompts (session cache minimum) with 4,096+ tokens to read that "
+                                       "neither the card, a RAM stash nor the session cache could save.", None),
         "session_cache_evictions_total": ("counter", "Saved conversations deleted to stay within the session cache budget.", None),
         "session_cache_errors_total": ("counter", "Session cache saves or loads that failed (logged; the server serves on).", None),
         "session_cache_save_seconds": ("histogram", "Time to save a conversation (or its new part) to the session cache.", SECONDS),
@@ -1113,9 +1139,9 @@ class Metrics:
                     self._hists[(name, lb)] = [[0] * len(buckets), 0.0, 0]
             for src in self.REUSE_SOURCES:
                 self._counters[("prompt_reused_tokens_total", tuple(sorted(lb + (("source", src),))))] = 0
-            for name in ("stashes_total", "stash_restores_total"):
+            for name in ("prompt_reread_tokens_total", "stashes_total", "stash_restores_total"):
                 self._counters[(name, lb)] = 0
-            for why in ("budget", "count"):
+            for why in ("budget", "count", "outdated"):
                 self._counters[("stash_drops_total", tuple(sorted(lb + (("reason", why),))))] = 0
             self._hists[("stash_restore_seconds", lb)] = [[0] * len(self.SECONDS), 0.0, 0]
         for op in ("save", "load"):
@@ -1709,6 +1735,10 @@ class Server:
             dev = device_label(self.eng)
             self.metrics.inc("prompt_reused_tokens_total", len(toks) - processed, source=source,
                              **({} if dev is None else {"device": dev}))
+        reread = getattr(self.eng, "reread", 0)
+        if reread and self.metrics is not None:
+            dev = device_label(self.eng)
+            self.metrics.inc("prompt_reread_tokens_total", reread, **({} if dev is None else {"device": dev}))
         t1 = time.time()
         pos = len(toks)
         stop_id = self.ids[T_STOP]

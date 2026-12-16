@@ -58,7 +58,9 @@ instead of being read again (minutes at long context):
 
 - after a restart of the server or the container,
 - after a sleep (`ARCANGEL_SLEEP_IDLE_SECONDS`),
-- when you come back to one of several conversations (the RAM stash keeps two).
+- when you come back to one of several conversations (the RAM stash keeps three),
+- when a conversation's last part changes (an edit, or an agent that rewrites its last turn) and the saved copy ends
+  before the change.
 
 It saves a conversation when the server switches away from it, before a sleep, on a clean stop (SIGTERM: give
 Docker time, e.g. `stop_grace_period: 60s`), and every 16k new tokens (`ARCANGEL_SESSION_CHECKPOINT_TOKENS`) in case
@@ -118,7 +120,8 @@ are the cards' together. With one engine the label is there only when `ARCANGEL_
 | `requests_running`, `requests_waiting` | gauges: the request generating now on each card (0 or 1) and those queued |
 | `context_used_tokens`, `context_size_tokens`, `stashed_conversations`, `kv_cache_bits` | gauges: each card's engine state |
 | `prompt_reused_tokens_total{source}` | prompt tokens not read again, by where their state came from: `live` (the card held it), `stash` (RAM), `disk` (session cache); with the prefill speed, the time each cache saves |
-| `stash_bytes`, `stash_budget_bytes`, `stashes_total`, `stash_restores_total`, `stash_drops_total{reason}`, `stash_restore_seconds` | RAM stashes, per card: RAM in use against `ARCANGEL_STASH_RAM_GB`, conversations stashed and switched back to, and those dropped unused (`budget`: raise `ARCANGEL_STASH_RAM_GB`; `count`: two a card) |
+| `prompt_reread_tokens_total` | prompt tokens read again although the card or a stash held them, per card: the prompt changed before the point their state was kept at (the state cannot be rewound) |
+| `stash_bytes`, `stash_budget_bytes`, `stashes_total`, `stash_restores_total`, `stash_drops_total{reason}`, `stash_restore_seconds` | RAM stashes, per card: RAM in use against `ARCANGEL_STASH_RAM_GB`, conversations stashed and switched back to, and those dropped (`outdated`: an older copy of a conversation stashed again later, harmless; `budget`: raise `ARCANGEL_STASH_RAM_GB`; `count`: three a card) |
 | `session_cache_bytes`, `session_cache_entries`, `session_cache_saves_total`, `session_cache_written_bytes_total`, `session_cache_save_seconds`, `session_cache_hits_total`, `session_cache_misses_total`, `session_cache_load_seconds`, `session_cache_evictions_total`, `session_cache_errors_total{op}` | `ARCANGEL_SESSION_CACHE`: what it holds, saves (bytes written: SSD wear) and their times, loads and long prompts nothing held, conversations evicted for the budget, failed saves and loads |
 | `sleeping`, `sleeps_total`, `wakes_total`, `wake_seconds` | `ARCANGEL_SLEEP_IDLE_SECONDS`: 1 while the engines are closed, the closes and reloads, a histogram of reload times |
 | `build_info{version,model}`, `last_request_timestamp_seconds`, `process_start_time_seconds` | the running server (the last without the prefix) |
