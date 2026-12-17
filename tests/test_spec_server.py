@@ -759,30 +759,49 @@ def test_metrics_integration_counts_error_before_dead_engine_exit(stream):
 # prompt-cache snapshots (Engine.load_prompt): no GPU/.so required, the ctypes calls are stubbed
 
 class _StashLib:
-    """The snapshot calls load_prompt makes: named snapshots and stashed conversations, by id, as the sequence the
-    stub engine held (restoring one puts that sequence back)."""
+    """The snapshot calls load_prompt makes, by id, as the sequence the stub engine held. Restoring a stash puts its K/V
+    rows back too; a plain snapshot holds the state alone, so the rows below it must still be that sequence's."""
 
     def __init__(self, eng):
         self.eng = eng
         self.seq = {srv.Engine.SNAP_ZERO: []}
+        self.full = set()  # the ids that hold their rows
+        self.rows = []  # the card's K/V rows, as tokens
+
+    def sync(self):
+        """The rows of what the engine read or generated since the last call."""
+        self.rows[:len(self.eng.read)] = self.eng.read
 
     def ink_save(self, h, snap, pos):
-        assert pos == len(self.eng.read)
+        self.sync()
+        if pos != len(self.eng.read):
+            return -1  # snapshots are taken at the end of the sequence
         self.seq[snap] = list(self.eng.read)
+        self.full.discard(snap)
         return 0
 
     def ink_restore(self, h, snap):
+        self.sync()
         if snap not in self.seq:
             return -1
-        self.eng.read = list(self.seq[snap])
-        return len(self.eng.read)
+        seq = self.seq[snap]
+        if snap in self.full:
+            self.rows[:len(seq)] = seq
+        assert self.rows[:len(seq)] == seq, "a state restored over another conversation's rows"
+        self.eng.read = list(seq)
+        return len(seq)
 
     def ink_stash(self, h, snap, sid):
-        self.seq[sid] = self.seq[snap]
+        self.sync()
+        seq = self.seq[snap]
+        assert snap in self.full or self.rows[:len(seq)] == seq, "stashed another conversation's rows"
+        self.seq[sid] = seq
+        self.full.add(sid)
         return 0
 
     def ink_drop(self, h, sid):
         self.seq.pop(sid, None)
+        self.full.discard(sid)
         return 0
 
 
@@ -805,10 +824,18 @@ def _bare_engine():
     e.logits = np.zeros(16, dtype=np.float32)
     e.read = []  # the engine's sequence, as prefill and restore leave it
     e.processed = []
-    e.check = lambda rc: rc
+    e.keep_replies = True  # as Qwen4
+
+    def check(rc):
+        assert rc >= 0
+        return rc
+
+    e.check = check
 
     def prefill(toks, start):
         assert toks, "a prefill of no tokens leaves the logits stale"
+        assert start == len(e.read), "read from somewhere else than where the state is"
+        e.lib.sync()
         e.read = e.read[:start] + list(toks)
         e.logits[:] = _logits_after(e.read)
         e.processed.append(len(toks))
@@ -903,6 +930,100 @@ def test_a_stash_that_cannot_be_resumed_is_not_brought_back():
     assert _load(e, a + [1]) == 1
 
 
+def _held_ids(e):
+    """The snapshots the engine should hold: the prompt's, the empty one, each stash and the prompt state beside it."""
+    return {e.SNAP_PROMPT, e.SNAP_ZERO} | {sid for sid, _ in e.stash} | {p for p, _ in (e.stash_replies or {}).values()}
+
+
+def test_a_stash_keeps_the_reply_after_its_prompt():
+    # 2026-12-17: two agents took turns on a card; after replies of 9,236 and 7,565 tokens the next turn read them again
+    e = _bare_engine()
+    a, b = list(range(1000, 4000)), list(range(10000, 13000))
+    _load(e, a)
+    _generate(e, 900)
+    a = a + [42] * 900
+    assert _load(e, b) == len(b)  # stashes a with its reply
+    _generate(e, 700)
+    b = b + [42] * 700
+    for turn in range(4):
+        a = a + [turn] * 30
+        assert _load(e, a) == 30  # only what is new
+        assert e.reuse_source == "stash" and e.reread == 0
+        _generate(e, 300)
+        a = a + [42] * 300
+        b = b + [turn] * 20
+        assert _load(e, b) == 20
+        _generate(e, 300)
+        b = b + [42] * 300
+    assert set(e.lib.seq) == _held_ids(e)  # nothing left behind
+
+
+def test_a_reply_that_comes_back_changed_goes_on_from_the_prompt():
+    e = _bare_engine()
+    a = list(range(1000, 4000))
+    _load(e, a)
+    _generate(e, 900)
+    _load(e, [5, 6, 7])
+    assert _load(e, a + [42] * 600 + [9] * 50) == 650  # the state cannot be rewound into the reply
+    assert e.reuse_source == "stash" and e.reread == 600
+    _load(e, [5, 6, 7])
+    assert _load(e, a) == 0  # the same request once more: its prompt's end, with the logits there
+    assert _load(e, a + [42] * 900 + [1]) == 1  # and the reply is still there
+
+
+def test_the_same_prompt_answered_again_keeps_the_new_reply():
+    e = _bare_engine()
+    a = list(range(1000, 4000))
+    _load(e, a)
+    _generate(e, 900)
+    _load(e, [5, 6, 7])
+    assert _load(e, a) == 0
+    e.tokens = a + [43] * 500
+    e.read = list(e.tokens)
+    _load(e, [5, 6, 7])
+    assert len(e.stash) == 1
+    assert _load(e, a + [43] * 500 + [1]) == 1
+    assert set(e.lib.seq) == _held_ids(e)
+
+
+def test_a_reply_is_left_out_when_short_failed_or_not_supported():
+    a = list(range(1000, 4000))
+    for n, broken, keep in ((srv.Engine.REPLY_MIN - 1, False, True), (900, True, True), (900, False, False)):
+        e = _bare_engine()
+        e.keep_replies = keep
+        _load(e, a)
+        _generate(e, n)
+        if broken:  # a step that failed: the engine is not where the token list says
+            e.read = e.read + [1]
+        _load(e, [5, 6, 7])
+        assert not e.stash_replies
+        assert _load(e, a + [42] * n + [1]) == n + 1
+        assert e.reuse_source == "stash"
+
+
+def test_the_stash_budget_counts_replies_and_their_second_state():
+    e = _bare_engine()
+    e.metrics = srv.Metrics()
+    e.layout = [1, 2, 4, 4, 4, 500, 8]
+    _load(e, list(range(1000, 4000)))
+    _generate(e, 900)
+    _load(e, [5, 6, 7])
+    assert e.stash_bytes() == 3900 + 500
+    e.stash_budget = 4399
+    e._trim_stash()
+    assert e.stash == [] and e.stash_bytes() == 0 and not e.stash_replies
+    assert set(e.lib.seq) == _held_ids(e)
+
+
+def test_a_card_is_chosen_by_the_reply_a_stash_keeps():
+    e = _bare_engine()
+    a = list(range(1000, 4000))
+    _load(e, a)
+    _generate(e, 900)
+    _load(e, [5, 6, 7])
+    assert srv.prompt_reuse(e, a + [42] * 900 + [1]) == 3900
+
+
 def test_outdated_stashes_go_before_other_conversations():
     e = _bare_engine()
     e.metrics = srv.Metrics()
@@ -928,7 +1049,12 @@ def _disk_engine(tmp_path):
     e.rows_read = lambda p0, p1, b0, b1: np.zeros((p1 - p0) * 4 + (b1 - b0) * 4, np.uint8)
     e.rows_write = lambda p0, p1, b0, b1, buf: None
     e.state_save = lambda: np.zeros(8, np.uint8)
-    e.state_load = lambda snap, toks, buf: e.lib.seq.__setitem__(snap, [int(t) for t in toks])
+
+    def state_load(snap, toks, buf):
+        e.lib.seq[snap] = [int(t) for t in toks]
+        e.lib.full.add(snap)  # its rows were written just before
+
+    e.state_load = state_load
     e.metrics = srv.Metrics()
     e.cache = sc.SessionCache(tmp_path / "cache", 1 << 30, 5000, {"layout": e.layout}, metrics=e.metrics,
                               log=lambda s: None)

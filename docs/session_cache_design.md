@@ -101,7 +101,9 @@ Saving on every request would rewrite the 65 MB state each time: ~190 GB a day a
 live conversation is flushed only when it is about to be lost, or periodically:
 
 1. **Switching away.** In `Engine.load_prompt`, at the two places `_stash_active` runs today. The conversation
-   is also stashed in RAM, as now, so switching back stays a sub-second RAM restore.
+   is also stashed in RAM, as now, so switching back stays a sub-second RAM restore. The RAM stash also holds the reply
+   after the prompt; the saved files end at the prompt, so a conversation that comes back from disk reads its last
+   reply again.
 2. **Sleep.** In `Server._sleep`, before `release()`. RAM stashes are already on disk: they were flushed when they
    were stashed.
 3. **Shutdown.** On SIGTERM: a handler that waits for the running request's turn (the engine lock), flushes, then

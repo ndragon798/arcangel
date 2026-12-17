@@ -185,6 +185,7 @@ class Engine:
             bpt = L.ink_stash_bytes_per_token(self.h)
             if bpt > 0:
                 self.stash_bpt = bpt
+                self.keep_replies = True
         L.ink_chunk.argtypes = [ctypes.c_void_p]
         self.chunk = L.ink_chunk(self.h)
         self.max_check = 8  # tokens a check runs on the fast path (older libraries: 8)
@@ -216,6 +217,7 @@ class Engine:
                 self._d2tok = (ctypes.c_int32 * 7)()
         self.tokens = []  # what the engine has processed, in order
         self.stash, self.prompt_len = None, 0
+        self.stash_replies = None
         self.check(L.ink_save(self.h, self.SNAP_ZERO, 0))  # the empty state (zero convolution history)
 
     def free_mb(self):
@@ -231,6 +233,7 @@ class Engine:
             self.lib.ink_close(self.h)
             self.h = None
         self.tokens, self.stash, self.prompt_len = [], None, 0
+        self.stash_replies = None
 
     # ----------------------------------------------------------------------------------------------
     # session cache on disk (server/session_cache.py)
@@ -425,6 +428,13 @@ class Engine:
     STASH_MIN = 1024  # only conversations with prompts at least this long are worth stashing
     STASH_MAX = 6  # three conversations with the previous copy of each (see _outdated), RAM budget permitting
     stash: list | None = None  # [(id, prompt tokens)], made on first stash (see _stash_active)
+    # A stash also keeps the reply written after its prompt, when it is worth it: the next turn then goes on from the
+    # reply's end, and from the prompt's end when the reply comes back changed (a client that rewrites tool calls).
+    # stash id -> (snapshot of the state at the prompt's end, prompt + reply tokens); stash `id` is at the reply's end.
+    stash_replies: dict | None = None
+    keep_replies = False  # the engine takes snapshots right after generating (Qwen4)
+    REPLY_MIN = 128  # tokens; a shorter reply is read again faster than its second state is worth (~65 MB of RAM)
+    SNAP_END = 7  # the snapshot a reply's end passes through on its way to a stash
     prompt_len = 0
     # The snapshots hold the engine state at a prompt's end but not the logits there, which the first sampled token
     # needs: a copy is kept beside each, so a request that is exactly a snapshotted prompt reads nothing again.
@@ -451,21 +461,73 @@ class Engine:
         if self.prompt_len < self.STASH_MIN:
             return
         ptoks = self.tokens[:self.prompt_len]
-        if any(p == ptoks for _, p in self.stash):
-            return
+        reply = self.keep_replies and len(self.tokens) - self.prompt_len >= self.REPLY_MIN
+        same = next((i for i, (_, p) in enumerate(self.stash) if p == ptoks), None)
+        if same is not None:
+            if not reply or self._stash_tokens(*self.stash[same]) == self.tokens:
+                return
+            self._drop_stash(same)  # the same prompt with another reply (or none): the new one is what goes on
         sid = self.next_id
         self.next_id += 1
         t0 = time.time()
-        self.check(self.lib.ink_stash(self.h, self.SNAP_PROMPT, sid))
+        full = self._stash_reply(sid, ptoks) if reply else None
+        if full is None:
+            full = ptoks
+            self.check(self.lib.ink_stash(self.h, self.SNAP_PROMPT, sid))
         self.stash.append((sid, ptoks))
         if self.stash_logits is None:
             self.stash_logits = {}
         if self.prompt_logits is not None:
             self.stash_logits[sid] = self.prompt_logits
         self._count("stashes_total")
-        print(f"cache: {self._card()}stashed a conversation in RAM ({len(ptoks)} tokens, "
-              f"{len(ptoks) * self.stash_bpt / 2**30:.2f} GiB, {time.time() - t0:.2f} s); {self._stash_note()}", flush=True)
+        note = f", {len(full) - len(ptoks)} of them its last reply" if len(full) > len(ptoks) else ""
+        print(f"cache: {self._card()}stashed a conversation in RAM ({len(full)} tokens{note}, "
+              f"{self._stash_size(sid, ptoks) / 2**30:.2f} GiB, {time.time() - t0:.2f} s); {self._stash_note()}", flush=True)
         self._trim_stash()
+
+    def _stash_reply(self, sid, ptoks):
+        """Stash the live conversation up to the end of its reply as sid, with the state at its prompt's end beside it.
+        Leaves the card at the prompt's end. Returns the tokens stashed, or None when the engine is not at the reply's
+        end (a generation that failed): the caller then stashes the prompt alone."""
+        full = list(self.tokens)
+        if self.lib.ink_save(self.h, self.SNAP_END, len(full)) < 0:
+            return None
+        psid = self.next_id
+        self.next_id += 1
+        self.check(self.lib.ink_stash(self.h, self.SNAP_END, sid))
+        self.lib.ink_drop(self.h, self.SNAP_END)
+        # there is no call that copies a snapshot: make it live (its K/V rows are still in place) and save it again
+        self.check(self.lib.ink_restore(self.h, self.SNAP_PROMPT))
+        self.tokens = list(ptoks)
+        self.check(self.lib.ink_save(self.h, psid, len(ptoks)))
+        if self.stash_replies is None:
+            self.stash_replies = {}
+        self.stash_replies[sid] = (psid, full)
+        return full
+
+    def _stash_tokens(self, sid, ptoks):
+        """All the tokens a stash holds: its prompt and, when kept, the reply after it."""
+        kept = (self.stash_replies or {}).get(sid)
+        return kept[1] if kept is not None else ptoks
+
+    def _stash_size(self, sid, ptoks):
+        """Host RAM of one stash: its K/V rows, and the second state a kept reply costs."""
+        kept = (self.stash_replies or {}).get(sid)
+        if kept is None:
+            return len(ptoks) * self.stash_bpt
+        layout = getattr(self, "layout", None)
+        return len(kept[1]) * self.stash_bpt + (layout[5] if layout else 0)
+
+    def _drop_stash(self, i):
+        """Forget stash i and free its RAM. Returns its prompt tokens."""
+        sid, p = self.stash.pop(i)
+        self.lib.ink_drop(self.h, sid)
+        kept = (self.stash_replies or {}).pop(sid, None)
+        if kept is not None:
+            self.lib.ink_drop(self.h, kept[0])
+        if self.stash_logits:
+            self.stash_logits.pop(sid, None)
+        return p
 
     def _card(self):
         return f"device {self.device}: " if self.device is not None else ""
@@ -485,11 +547,10 @@ class Engine:
 
     def stash_bytes(self):
         """Host RAM the stashed conversations take now (the budget's measure)."""
-        return sum(len(p) for _, p in self.stash or []) * self.stash_bpt
+        return sum(self._stash_size(sid, p) for sid, p in self.stash or [])
 
     def _stash_note(self):
-        used = sum(len(p) for _, p in self.stash or []) * self.stash_bpt
-        return f"{len(self.stash or [])} stashed, {used / 2**30:.2f} of {self.stash_budget / 2**30:.1f} GiB"
+        return f"{len(self.stash or [])} stashed, {self.stash_bytes() / 2**30:.2f} of {self.stash_budget / 2**30:.1f} GiB"
 
     def _trim_stash(self, keep=0):
         """Keep at most STASH_MAX stashes and within the host RAM budget; never drops the newest `keep` entries.
@@ -497,13 +558,10 @@ class Engine:
         if not self.stash:
             return
         while len(self.stash) > keep and (len(self.stash) > self.STASH_MAX or
-                              sum(len(p) for _, p in self.stash) * self.stash_bpt > self.stash_budget):
+                              self.stash_bytes() > self.stash_budget):
             i = next((i for i in range(len(self.stash) - keep) if self._outdated(i)), None)
             outdated = i is not None
-            old, p = self.stash.pop(i if outdated else 0)
-            self.lib.ink_drop(self.h, old)
-            if self.stash_logits:
-                self.stash_logits.pop(old, None)
+            p = self._drop_stash(i if outdated else 0)
             over_count = len(self.stash) >= self.STASH_MAX
             why = "more than " + str(self.STASH_MAX) if over_count else "over the RAM budget"
             self._count("stash_drops_total", reason="outdated" if outdated else "count" if over_count else "budget")
@@ -532,18 +590,21 @@ class Engine:
             raise ValueError(f"prompt of {len(toks)} tokens does not fit the {self.n_ctx}-token context")
         lcp = self.lcp(self.tokens, toks)
         # What each state saves is where reading can go on from it, not how much it shares (see _resume): the live
-        # conversation goes on from its last token, or from its prompt snapshot; a stash from its prompt's end.
+        # conversation goes on from its last token, or from its prompt snapshot; a stash from the end of the
+        # reply it keeps, or from its prompt's end.
         if lcp == len(self.tokens) and lcp < len(toks):
             live = lcp
         else:
             live = self._resume(lcp, self.prompt_len, len(toks), self.prompt_logits is not None)
-        best, best_at, shared = None, 0, lcp
+        best, best_at, best_reply, shared = None, 0, False, lcp
         for i, (sid, ptoks) in enumerate(self.stash or []):
-            l = self.lcp(ptoks, toks)
+            full = self._stash_tokens(sid, ptoks)
+            l = self.lcp(full, toks)
             shared = max(shared, l)
-            at = self._resume(l, len(ptoks), len(toks), sid in (self.stash_logits or {}))
+            reply = len(full) > len(ptoks) and l == len(full) < len(toks)
+            at = l if reply else self._resume(min(l, len(ptoks)), len(ptoks), len(toks), sid in (self.stash_logits or {}))
             if at > best_at:
-                best, best_at = i, at
+                best, best_at, best_reply = i, at, reply
         switch = best_at > live
         held = max(live, best_at)
         disk = None
@@ -571,9 +632,13 @@ class Engine:
             self._trim_stash(keep=1)  # it is restored next
             t_sw = time.time()
             pos = self.check(self.lib.ink_restore(self.h, sid))
+            have = self._stash_tokens(sid, ptoks)
+            if len(have) > len(ptoks) and not best_reply:
+                # its reply came back changed: the rows are in place now, the state goes back to the prompt's end
+                pos, have = self.check(self.lib.ink_restore(self.h, self.stash_replies[sid][0])), ptoks
             self.check(self.lib.ink_save(self.h, self.SNAP_PROMPT, pos))
-            self.tokens, self.prompt_len = list(ptoks), pos
-            self.prompt_logits = (self.stash_logits or {}).get(sid)
+            self.tokens, self.prompt_len = list(have), pos
+            self.prompt_logits = None if best_reply else (self.stash_logits or {}).get(sid)
             lcp = self.lcp(self.tokens, toks)
             source = "stash"
             self._count("stash_restores_total")
@@ -1277,8 +1342,9 @@ class Metrics:
 def prompt_reuse(eng, toks):
     """Prompt tokens of toks an engine would not have to read: what it holds, or a stashed conversation, shares."""
     best = Engine.lcp(eng.tokens, toks)
-    for _, p in getattr(eng, "stash", None) or []:
-        best = max(best, Engine.lcp(p, toks))
+    replies = getattr(eng, "stash_replies", None) or {}
+    for sid, p in getattr(eng, "stash", None) or []:
+        best = max(best, Engine.lcp(replies[sid][1] if sid in replies else p, toks))
     return best
 
 

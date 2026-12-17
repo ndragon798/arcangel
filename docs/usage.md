@@ -147,7 +147,8 @@ rate(arcangel_prompt_seconds_total[5m]) + rate(arcangel_generation_seconds_total
 
 - **Conversations are cached.** The server keeps the current conversation on the GPU and continues it without
   re-reading the prompt, and stashes up to six copies of others in system RAM, so an agent's side requests (titles,
-  summaries) do not cost a full re-read.
+  summaries) do not cost a full re-read. With Qwen4 a stash includes the last reply (from 128 tokens), so the next
+  turn reads only what is new.
 - **It never spills.** The engine refuses to start rather than overflow into system RAM unexpectedly. If it
   reports too little free VRAM, close other GPU programs or lower the context. A desktop on the same card uses
   0.8-1.2 GB on a B580, and that amount moves around.
