@@ -50,6 +50,25 @@ void host_free_raw(const sycl::context & ctx, void * p) {
     else release(sycl::get_native<sycl::backend::ext_oneapi_level_zero>(ctx), p);
 }
 
+void host_import(const sycl::context & ctx, void * p, size_t bytes) {
+    static const auto alloc = (ze_alloc_host_fn) ze_sym("zeMemAllocHost");
+    if (!alloc) throw std::runtime_error("shared host memory: no Level Zero loader");
+    struct {
+        uint32_t stype;  // ZE_STRUCTURE_TYPE_EXTERNAL_MEMMAP_SYSMEM_EXT_DESC = 0x00020037
+        const void * pNext;
+        void * mem;
+        uint64_t size;
+    } sm{0x00020037, nullptr, p, bytes};
+    const ink_ze_host_mem_alloc_desc desc{0x16, &sm, 0};
+    void * got = nullptr;
+    const int r = alloc(sycl::get_native<sycl::backend::ext_oneapi_level_zero>(ctx), &desc, bytes, 4096, &got);
+    if (r != 0) throw std::runtime_error("shared host memory: the driver cannot import it (zeMemAllocHost: " + std::to_string(r) + ")");
+    if (got != p) {  // a driver without the extension ignores the descriptor and allocates new memory
+        host_free_raw(ctx, got);
+        throw std::runtime_error("shared host memory: not supported by this driver");
+    }
+}
+
 namespace {
 struct ink_ze_event_pool_desc {
     uint32_t stype;  // ZE_STRUCTURE_TYPE_EVENT_POOL_DESC = 0x10

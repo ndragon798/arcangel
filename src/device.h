@@ -62,5 +62,10 @@ std::vector<int> auto_prompt_chunks(const sycl::device & dev);
 // never sees a later write). flags: 2 = uncached, 4 = write-combined. Free with host_free_raw.
 void * host_alloc_uncached(const sycl::context & ctx, size_t bytes, unsigned flags = 2);
 void host_free_raw(const sycl::context & ctx, void * p);
+// Make existing page-aligned host memory (e.g. shared memory other processes map too) readable by this context's GPUs as
+// pinned host memory, at the same address. Undone with host_free_raw (the memory itself stays the caller's). Throws
+// where the driver cannot. The context's card must be the only one the process sees (ZE_AFFINITY_MASK): the driver
+// binds imported memory to the first card it lists (compute-runtime 26.44).
+void host_import(const sycl::context & ctx, void * p, size_t bytes);
 
 }  // namespace ink

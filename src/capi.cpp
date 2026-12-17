@@ -45,7 +45,16 @@ sycl::context shared_context(const std::vector<sycl::device> & dv) {
     return ctxs->back().second;
 }
 
+// The experts' shared memory, imported into this process's context (ink_open_card)
+struct Imported {
+    sycl::context ctx;
+    void * p;
+    Imported(const sycl::context & c, void * mem, size_t bytes) : ctx(c), p(mem) { ink::host_import(ctx, mem, bytes); }
+    ~Imported() { ink::host_free_raw(ctx, p); }
+};
+
 struct Handle {
+    std::unique_ptr<Imported> imported;  // declared first: the model and engine below read it
     std::shared_ptr<Shared> shared;  // ink_open_shared (declared first: outlives the model and engine below)
     std::unique_ptr<ink::GgufFile> file;
     sycl::queue q;
@@ -213,6 +222,37 @@ int ink_open_shared(const char * path, int n, const int * devs, const int * n_ct
         for (int i = 0; i < n; ++i) out[i] = hs[i].release();
         return n;
     });
+}
+
+// One card of several, each in a process of its own (server/card_worker.py): a card the driver lost cannot be used again
+// by the process that lost it, but a new process can. The experts lie in memory the processes share: mem, ink_pool_bytes
+// long, from the caller (page-aligned); filled: 0 for the first process, which loads them, 1 once that one is open.
+// The process must see only its own card (ZE_AFFINITY_MASK). Returns a normal engine handle, or null (ink_error).
+long long ink_pool_bytes(const char * path) {
+    long long n = -1;
+    guarded([&] {
+        n = (long long) ink::qwen4::Model::pool_bytes(path);
+        return 0;
+    });
+    return n;
+}
+
+void * ink_open_card(const char * path, int n_ctx, int prompt_chunk, int kv_bits, void * mem, long long bytes, int filled) {
+    void * out = nullptr;
+    guarded([&] {
+        const std::vector<sycl::device> gpus = ink::level_zero_gpus();
+        if (gpus.size() != 1) throw std::runtime_error("ink_open_card: the process must see one card (ZE_AFFINITY_MASK), it sees " +
+                                                       std::to_string(gpus.size()));
+        auto h = std::make_unique<Handle>();
+        h->q = ink::make_queue();
+        h->imported = std::make_unique<Imported>(h->q.get_context(), mem, (size_t) bytes);
+        ink::qwen4::HostPool pool{(uint8_t *) mem, (size_t) bytes, 0, filled != 0};
+        h->q4m = std::make_unique<ink::qwen4::Model>(h->q, path, 0, 1, nullptr, &pool);
+        h->q4 = std::make_unique<ink::qwen4::Engine>(h->q, *h->q4m, n_ctx, prompt_chunk, kv_bits == 8 || kv_bits == 4 ? kv_bits : 16);
+        out = h.release();
+        return 0;
+    });
+    return out;
 }
 
 void ink_close(void * hp) { delete (Handle *) hp; }

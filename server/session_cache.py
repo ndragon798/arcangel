@@ -116,13 +116,15 @@ def _age(seconds):
 class SessionCache:
     CHUNK = 8192  # tokens a rows segment: bounds the host buffer a save needs
 
-    def __init__(self, root, budget_bytes, min_tokens, identity, metrics=None, log=None):
+    def __init__(self, root, budget_bytes, min_tokens, identity, metrics=None, log=None, also_libraries=()):
         """identity: everything a saved conversation must match to be used (the engine's layout without n_ctx,
-        model_identity, the engine library's sha256), JSON types only. Entries that do not match are deleted."""
+        model_identity, the engine library's sha256), JSON types only. Entries that do not match are deleted.
+        also_libraries: sha256 of other builds of the library whose entries are this engine's too; they become its own."""
         self.root = Path(root)
         self.budget = int(budget_bytes)
         self.min_tokens = int(min_tokens)
         self.identity = json.loads(json.dumps(identity))  # as it reads back from meta.json
+        self.also = set(also_libraries)
         self.pool = int(identity["layout"][4])
         self.state_bytes = int(identity["layout"][5])
         self.metrics = metrics
@@ -162,6 +164,11 @@ class SessionCache:
                 continue
             try:
                 meta = json.loads((d / "meta.json").read_text())
+                theirs = meta.get("identity")
+                if isinstance(theirs, dict) and theirs != self.identity and theirs.get("library") in self.also and \
+                        dict(theirs, library=self.identity["library"]) == self.identity:
+                    meta["identity"] = self.identity
+                    _write_atomic(d / "meta.json", json.dumps(meta).encode())
                 if meta.get("file_format") != FILE_FORMAT or meta.get("identity") != self.identity:
                     raise ValueError("saved by another engine, model or K/V setting")
                 p, segs, sf = int(meta["p"]), [list(map(int, s)) for s in meta["segments"]], meta["state_file"]

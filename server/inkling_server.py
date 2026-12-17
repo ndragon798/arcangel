@@ -34,6 +34,8 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from card_worker import CardLib, CardLost, Experts  # noqa: E402
 
 # The release: stable releases are tagged vX.Y.Z on main; the nightly branch carries the next version with "-dev".
 __version__ = "1.3.0-dev"
@@ -68,9 +70,10 @@ class Engine:
     SNAP_PROMPT, SNAP_ZERO = 0, 9
 
     def __init__(self, lib_path, model, n_ctx, chunk, kv_bits=8, stash_ram_gb=None, dspark_path=None, dflash2_dir=None,
-                 handle=None, device=None):
-        """handle: an engine ink_open_shared already opened (one of several cards); device: its card, for the logs."""
-        self.lib = ctypes.CDLL(str(lib_path))
+                 handle=None, device=None, lib=None):
+        """handle: an engine ink_open_shared already opened (one of several cards); device: its card, for the logs;
+        lib: a CardLib instead of the library itself (the card's engine runs in a process of its own)."""
+        self.lib = lib if lib is not None else ctypes.CDLL(str(lib_path))
         L = self.lib
         L.ink_open.restype = ctypes.c_void_p
         L.ink_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
@@ -325,6 +328,8 @@ class Engine:
             self.tokens, self.prompt_len = e.tokens.tolist(), pos
             self.prompt_logits = None
             return True
+        except CardLost:  # nothing wrong with the saved conversation
+            raise
         except Exception as ex:
             print(f"cache: {self._card()}loading a saved conversation failed: {ex}", flush=True)
             if self.cache.metrics is not None:
@@ -334,6 +339,12 @@ class Engine:
             self.tokens, self.prompt_len = [], 0
             self.prompt_logits = None
             return False
+
+    def forget(self):
+        """The card was lost, with everything it and its process held."""
+        self.h = None
+        self.tokens, self.stash, self.prompt_len = [], None, 0
+        self.stash_replies = self.prompt_logits = self.stash_logits = None
 
     def check(self, rc):
         if rc < 0:
@@ -1176,6 +1187,8 @@ class Metrics:
                                        "held it), stash (a conversation stashed in RAM), disk (the session cache).", None),
         "prompt_reread_tokens_total": ("counter", "Prompt tokens read again although the card or a RAM stash held them: the "
                                        "prompt changed before the point their state was kept at.", None),
+        "card_losses_total": ("counter", "Times the driver lost a card (a hang or a fault) and its process was replaced.", None),
+        "card_reopens_total": ("counter", "Times a lost card was opened again.", None),
         "stashes_total": ("counter", "Conversations stashed in RAM when the card switched away from them.", None),
         "stash_restores_total": ("counter", "Switches back to a conversation stashed in RAM.", None),
         "stash_drops_total": ("counter", "Stashed conversations dropped: an outdated copy of one stashed again twice "
@@ -1229,7 +1242,8 @@ class Metrics:
                     self._hists[(name, lb)] = [[0] * len(buckets), 0.0, 0]
             for src in self.REUSE_SOURCES:
                 self._counters[("prompt_reused_tokens_total", tuple(sorted(lb + (("source", src),))))] = 0
-            for name in ("prompt_reread_tokens_total", "stashes_total", "stash_restores_total"):
+            for name in ("prompt_reread_tokens_total", "stashes_total", "stash_restores_total", "card_losses_total",
+                         "card_reopens_total"):
                 self._counters[(name, lb)] = 0
             for why in ("budget", "count", "outdated"):
                 self._counters[("stash_drops_total", tuple(sorted(lb + (("reason", why),))))] = 0
@@ -1389,6 +1403,28 @@ def reopen_shared_engines(lib_path, engines):
         raise
 
 
+def open_card_engines(lib_path, model, devices, n_ctxs, chunk, kv_bits, stash_ram_gb):
+    """As open_shared_engines, with each card's engine in a process of its own (card_worker.py), so that losing a card
+    ends that process and not this one. Returns the engines and the memory they share."""
+    experts, engines = Experts(), []
+    try:
+        for i, dev in enumerate(devices):
+            lib = CardLib(lib_path, dev)
+            h = lib.start(model, n_ctxs[i], chunk, kv_bits[i], experts)
+            engines.append(Engine(lib_path, model, n_ctxs[i], chunk, kv_bits[i], stash_ram_gb, handle=h, device=dev, lib=lib))
+    except Exception:
+        for e in engines:
+            e.lib.kill()
+        experts.close()
+        raise
+    return engines, experts
+
+
+def card_processes(lib_path):
+    """Whether several cards run in a process each: yes, unless ARCANGEL_CARD_PROCESSES=0 or the library is older."""
+    return os.environ.get("ARCANGEL_CARD_PROCESSES", "1") != "0" and hasattr(ctypes.CDLL(str(lib_path)), "ink_open_card")
+
+
 # --------------------------------------------------------------------------------------------------
 # HTTP
 
@@ -1402,6 +1438,7 @@ class Server:
     # Several cards (--devices a,b): one engine a card, requests run side by side, each on one card. pool is the
     # condition guarding busy / used; None with one engine (requests then take turns under self.lock).
     pool = None
+    down, losses = {}, []  # (several cards) see card_lost
     GONE_POLL = 0.5  # seconds between checks that a request waiting for a card still has its client
     MIN_REUSE = 64  # prompt tokens a card must already hold to win the request over an empty / idle one
     _tl = threading.local()  # the request thread's engine (and its prompt's thinking flag)
@@ -1471,8 +1508,13 @@ class Server:
                     stash = kb / 2**20 / 4 / len(devices)
                 except (OSError, StopIteration, ValueError):
                     stash = 4.0 / len(devices)
-            self.engines = open_shared_engines(lib, args.model, devices, args.n_ctxs, args.chunk, args.kv_bits_list, stash)
+            if card_processes(lib):
+                self.engines, self.experts = open_card_engines(lib, args.model, devices, args.n_ctxs, args.chunk,
+                                                               args.kv_bits_list, stash)
+            else:
+                self.engines = open_shared_engines(lib, args.model, devices, args.n_ctxs, args.chunk, args.kv_bits_list, stash)
             self.pool = threading.Condition()
+            self.down, self.losses = {}, []  # card -> when it was lost; (time, card) of the last hour's losses
             self.busy = [False] * len(devices)
             self.used = [0.0] * len(devices)  # when each card last finished a request (the least recently used goes first)
             cards = ", ".join(f"device {e.device}: context {e.n_ctx}, {b}-bit KV cache, prompt chunk {e.chunk}"
@@ -1558,6 +1600,8 @@ class Server:
         self.save_all("going to sleep")
         for e in self.engines:
             e.release()
+        if self.experts is not None:
+            self.experts.close()
         self.asleep = True
         if self.metrics is not None:
             self.metrics.inc("sleeps_total")
@@ -1570,9 +1614,13 @@ class Server:
         """Under residency: open every engine again, as at start (the prompt cache starts empty)."""
         t0 = time.time()
         if len(self.engines) > 1:
-            reopen_shared_engines(self.lib_path, self.engines)
+            if self.experts is not None:
+                self._open_cards()
+            else:
+                reopen_shared_engines(self.lib_path, self.engines)
             if self.pool is not None:
                 with self.pool:
+                    self.down.clear()
                     self.busy = [False] * len(self.engines)
                     self.used = [0.0] * len(self.engines)
         else:
@@ -1592,6 +1640,77 @@ class Server:
         free = self.engines[0].free_mb()
         note = f", {free} MiB free on the card" if free is not None else ""
         print(f"wake: engines ready in {dt:.1f} s{note}", flush=True)
+
+    # Several cards, each in its own process (experts is the memory they share; None otherwise). A card its driver loses
+    # is taken out of the pool, its process ended, and opened again in a new one in the background (reopen_card).
+    experts = None
+    closing = False
+    DOWN_WAIT = 120.0  # seconds a request waits for a lost card to come back when no other card fits it
+    REOPEN_DELAYS = (0.0, 30.0, 120.0, 600.0)  # before opening a card again: longer each time it was lost within the hour
+
+    def _open_cards(self):
+        """Under residency: a new process for every card (after a sleep)."""
+        self.experts = Experts()
+        try:
+            for e in self.engines:
+                e.attach(e.lib.start(e.model, e.n_ctx, e.chunk_arg, e.kv_bits, self.experts))
+        except Exception:
+            for e in self.engines:
+                e.lib.kill()
+                e.forget()
+            self.experts.close()
+            raise
+
+    def card_lost(self, i):
+        """Card i was lost while the caller held it: end its process and open it again in the background."""
+        e = self.engines[i]
+        with self.pool:
+            if i in self.down:
+                return
+            now = time.time()
+            self.losses = [(t, c) for t, c in self.losses if now - t < 3600] + [(now, i)]
+            n = sum(c == i for _, c in self.losses)
+            self.down[i] = now
+            self.pool.notify_all()
+        delay = self.REOPEN_DELAYS[min(n, len(self.REOPEN_DELAYS)) - 1]
+        print(f"card: device {e.device} was lost ({e.lib.lost}); the other cards serve on"
+              f"{f', opening it again in {delay:.0f} s (lost {n} times within the hour)' if delay else ', opening it again'}",
+              flush=True)
+        if self.metrics is not None:
+            self.metrics.inc("card_losses_total", device=device_label(e))
+        e.lib.kill()
+        e.forget()
+        threading.Thread(target=self.reopen_card, args=(i, delay), name=f"reopen-{e.device}", daemon=True).start()
+
+    def reopen_card(self, i, delay):
+        e = self.engines[i]
+        mark = self.down.get(i)
+        while True:
+            time.sleep(delay)
+            with self.residency:
+                # asleep: the next wake opens every card; another mark: that already happened
+                if self.asleep or self.closing or mark is None or self.down.get(i) != mark:
+                    return
+                self.active += 1  # no sleep while it opens
+            t0 = time.time()
+            try:
+                e.attach(e.lib.start(e.model, e.n_ctx, e.chunk_arg, e.kv_bits, self.experts))
+                with self.pool:
+                    self.down.pop(i, None)
+                    self.busy[i], self.used[i] = False, 0.0
+                    self.pool.notify_all()
+                print(f"card: device {e.device} is back ({time.time() - t0:.1f} s)", flush=True)
+                if self.metrics is not None:
+                    self.metrics.inc("card_reopens_total", device=device_label(e))
+                return
+            except Exception as ex:
+                e.lib.kill()
+                e.forget()
+                delay = max(30.0, min(600.0, 2 * delay))
+                print(f"card: device {e.device} could not be opened again ({ex}); next try in {delay:.0f} s", flush=True)
+            finally:
+                with self.residency:
+                    self.active -= 1
 
     def sleep_watchdog(self, idle_s):
         """A daemon thread closing the engines after idle_s seconds without chat completions."""
@@ -1626,9 +1745,11 @@ class Server:
         from session_cache import CacheNotWritable, SessionCache, file_sha256, model_identity
         t0 = time.time()
         identity = {"layout": lay[:7], "model": model_identity(args.model), "library": file_sha256(lib)}
+        # conversations saved by these builds of the library too: their engine computes the same (see docs/usage.md)
+        also = [x for x in re.split(r"[,\s]+", os.environ.get("ARCANGEL_SESSION_CACHE_ALSO", "")) if x]
         try:
             cache = SessionCache(root, float(args.session_cache_gb) * 2**30, args.session_cache_min_tokens, identity,
-                                 metrics=self.metrics)
+                                 metrics=self.metrics, also_libraries=also)
         except (CacheNotWritable, PermissionError) as e:
             print(f"cache: session cache: OFF: {e}", flush=True)
             if self.metrics is not None:
@@ -1737,11 +1858,13 @@ class Server:
         fits = [i for i in range(n) if len(toks) < self.engines[i].n_ctx] or list(range(n))
         disk = self.disk_reuse(toks, fits)  # outside the pool lock: lookups compare token arrays
         with self.pool:
-            while all(self.busy[i] for i in fits):
-                self.pool.wait(None if gone is None else self.GONE_POLL)
+            while all(self.busy[i] or i in self.down for i in fits):
+                if all(i in self.down and time.time() - self.down[i] > self.DOWN_WAIT for i in fits):
+                    raise RuntimeError("the card this prompt fits was lost and has not come back yet; try again later")
+                self.pool.wait(self.GONE_POLL if gone is not None or self.down else None)
                 if gone is not None and gone():
                     return None
-            free = [i for i in fits if not self.busy[i]]
+            free = [i for i in fits if not self.busy[i] and i not in self.down]
             reuse = {i: prompt_reuse(self.engines[i], toks) for i in free}
             best = max(free, key=lambda i: (reuse[i], -i))
             from_disk = [i for i in free if disk.get(i, 0) >= reuse[best] + Engine.DISK_MIN_GAIN]
@@ -1792,24 +1915,40 @@ class Server:
         toks = self.tok.encode(prompt, add_special_tokens=False).ids
         if self.pool is None:
             return self._generate(body, emit, gone, arrived, toks, thinking)
+        sent = False
+
+        def out(kind, val):
+            nonlocal sent
+            sent = True
+            emit(kind, val)
+
         mx = self.metrics
-        if mx is not None:
-            mx.queue_enter()
-        try:
-            card = self.acquire_card(toks, gone)
-        finally:
+        waiting_since = arrived
+        while True:
             if mx is not None:
-                mx.queue_leave(time.time() - arrived)
-        if card is None:  # nothing ran: only the cancelled request is counted
-            if mx is not None:
-                mx.inc("requests_total", finish="cancelled")
-            return {"finish": "cancelled", "tool_calls": [], "timing": None}
-        self._tl.eng = self.engines[card]
-        try:
-            return self._generate(body, emit, gone, arrived, toks, thinking)
-        finally:
-            self._tl.eng = None
-            self.release_card(card)
+                mx.queue_enter()
+            try:
+                card = self.acquire_card(toks, gone)
+            finally:
+                if mx is not None:
+                    mx.queue_leave(time.time() - waiting_since)
+            if card is None:  # nothing ran: only the cancelled request is counted
+                if mx is not None:
+                    mx.inc("requests_total", finish="cancelled")
+                return {"finish": "cancelled", "tool_calls": [], "timing": None}
+            e = self._tl.eng = self.engines[card]
+            try:
+                return self._generate(body, out, gone, arrived, toks, thinking)
+            except CardLost:
+                if sent:  # the client has part of an answer: it cannot be taken back
+                    raise
+                print(f"card: device {e.device}: its request starts over (nothing was sent yet)", flush=True)
+                waiting_since = time.time()
+            finally:
+                self._tl.eng = None
+                if getattr(getattr(e, "lib", None), "lost", None):  # also when a save after the reply found out
+                    self.card_lost(card)
+                self.release_card(card)
 
     def _generate(self, body, emit, gone, arrived, toks, thinking):
         max_new = int(body.get("max_completion_tokens") or body.get("max_tokens") or self.args.max_tokens)
@@ -2034,6 +2173,9 @@ def make_handler(server, metrics_only=False):
                 {"version": server.version, "model": server.args.name})]
         out += [(g + "requests_running", "Chat completions generating now (at most one a card).", r, lb) for lb, _, r, _ in cards]
         out.append((g + "requests_waiting", "Chat completions waiting for an engine (for a free card with several).", mx.waiting, {}))
+        down = getattr(server, "down", None) or {}
+        out += [(g + "card_up", "1 while the card serves; 0 after it was lost, until it is opened again.", int(i not in down), lb)
+                for i, (lb, _, _, _) in enumerate(cards)]
         out += [(g + "context_size_tokens", "Each card's context length.", e.n_ctx, lb) for lb, e, _, _ in cards]
         out += [(g + "context_used_tokens", "Tokens of context each card holds (its last conversation).", len(e.tokens), lb)
                 for lb, e, _, _ in cards]

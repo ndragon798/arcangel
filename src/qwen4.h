@@ -68,6 +68,22 @@ struct Layer {
     Wt eh_proj, enorm, hnorm, head_norm, head_down, head_up;
 };
 
+// Host memory for the experts that the caller owns (shared memory mapped into several processes, one a card, so they hold
+// one copy; ink_open_card). The weights lie in it in load order, each from a 4 KiB boundary. filled: an earlier process
+// put them there already, so only their addresses are needed.
+struct HostPool {
+    uint8_t * base = nullptr;
+    size_t bytes = 0, used = 0;
+    bool filled = false;
+    static size_t padded(size_t n) { return (n + 4095) & ~(size_t) 4095; }
+    uint8_t * take(size_t n) {
+        if (used + padded(n) > bytes) return nullptr;
+        uint8_t * p = base + used;
+        used += padded(n);
+        return p;
+    }
+};
+
 class Model {
 public:
     // path: the first shard; the second (the n-gram table) is found next to it. tp_n > 1: tensor-parallel shard tp_i of
@@ -75,7 +91,10 @@ public:
     // host_from: another (whole) model of the same file in the same SYCL context (one context holding both cards): this
     // one loads only its VRAM weights and reads the experts (pinned host memory) and the n-gram table through it, so
     // two engines on two cards hold one copy of them (ink_open_shared). It must outlive this model.
-    Model(sycl::queue & q, const std::string & path, int tp_i = 0, int tp_n = 1, const Model * host_from = nullptr);
+    Model(sycl::queue & q, const std::string & path, int tp_i = 0, int tp_n = 1, const Model * host_from = nullptr,
+          HostPool * pool = nullptr);
+    // the pool a whole model needs (0: not a Qwen4 file)
+    static size_t pool_bytes(const std::string & path);
     ~Model();
     Model(const Model &) = delete;
     Model & operator=(const Model &) = delete;

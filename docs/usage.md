@@ -122,6 +122,7 @@ are the cards' together. With one engine the label is there only when `ARCANGEL_
 | `context_used_tokens`, `context_size_tokens`, `stashed_conversations`, `kv_cache_bits` | gauges: each card's engine state |
 | `prompt_reused_tokens_total{source}` | prompt tokens not read again, by where their state came from: `live` (the card held it), `stash` (RAM), `disk` (session cache); with the prefill speed, the time each cache saves |
 | `prompt_reread_tokens_total` | prompt tokens read again although the card or a stash held them, per card: the prompt changed before the point their state was kept at (the state cannot be rewound) |
+| `card_up`, `card_losses_total`, `card_reopens_total` | several cards: whether each serves now, times the driver lost it, times it was opened again |
 | `stash_bytes`, `stash_budget_bytes`, `stashes_total`, `stash_restores_total`, `stash_drops_total{reason}`, `stash_restore_seconds` | RAM stashes, per card: RAM in use against `ARCANGEL_STASH_RAM_GB`, conversations stashed and switched back to, and those dropped (`outdated`: an older copy of a conversation stashed again twice since, harmless; `budget`: raise `ARCANGEL_STASH_RAM_GB`; `count`: six a card) |
 | `session_cache_bytes`, `session_cache_entries`, `session_cache_saves_total`, `session_cache_written_bytes_total`, `session_cache_save_seconds`, `session_cache_hits_total`, `session_cache_misses_total`, `session_cache_load_seconds`, `session_cache_evictions_total`, `session_cache_errors_total{op}` | `ARCANGEL_SESSION_CACHE`: what it holds, saves (bytes written: SSD wear) and their times, loads and long prompts nothing held, conversations evicted for the budget, failed saves and loads |
 | `sleeping`, `sleeps_total`, `wakes_total`, `wake_seconds` | `ARCANGEL_SLEEP_IDLE_SECONDS`: 1 while the engines are closed, the closes and reloads, a histogram of reload times |
@@ -209,6 +210,24 @@ Measured with Qwen4-35B-A3B UD-Q2_K_XL on an Arc Pro B50 (256k context) and an A
 copy drafting: two separate servers held 26.6 GiB of host RAM once loaded (27.2 GiB after a few requests on each
 card); one server with `ARCANGEL_DEVICES=1,0` held 13.6 GiB (14.0 GiB), at the same decode speed on each card
 (B50 67-84 tok/s, B580 84-97 tok/s, two requests at once).
+
+**When a card is lost.** The GPU driver sometimes loses a card (a hang or a fault: `UR_RESULT_ERROR_DEVICE_LOST`), and a
+process that lost one cannot use it again. So each card's engine runs in a process of its own. When its card is lost,
+the process crashes, or a call never returns, only that process is ended and replaced:
+
+- the other cards go on undisturbed, and new requests go to them meanwhile;
+- a request the lost card was running starts over on another card if nothing of its answer had been sent yet, else the
+  client gets an error; a prompt no other card fits waits up to two minutes for the card to come back;
+- the card's live conversation and its RAM stashes are gone; what the session cache saved comes back from disk;
+- a card lost again within the hour is opened again after 30 s, then 2 min, then 10 min.
+
+The log has a `card:` line for each step; metrics: `arcangel_card_up`, `arcangel_card_losses_total`,
+`arcangel_card_reopens_total`. The processes share one copy of the experts through shared memory.
+`ARCANGEL_CARD_PROCESSES=0` runs every card in the server's own process, as before.
+
+**Saved conversations and engine updates.** The session cache only uses conversations saved by the same engine library,
+and deletes others at start. When an update is known to compute the same, `ARCANGEL_SESSION_CACHE_ALSO=<sha256 of the
+earlier libinkling.so>` keeps the ones it saved (needed for one start; they are marked as the new library's).
 
 The installer adds this provider to `~/.config/opencode/opencode.json` (a backup is kept):
 

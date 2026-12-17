@@ -33,6 +33,13 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   two saves (~65 MB more each), and no longer writes a whole second copy (~2 GB at 160k tokens) when an agent forks a
   conversation for one reply. New metric
   `prompt_reread_tokens_total`; `stash_drops_total` has `reason="outdated"`.
+- **Several cards: losing one no longer takes the server down.** When the driver lost a card (`DEVICE_LOST`), every
+  request sent to it failed until the server was restarted, and in the end the whole server hung: a process cannot use a
+  card again once it has lost it. Each card's engine now runs in a process of its own (`server/card_worker.py`), which is
+  ended and replaced in the background while the other cards serve on; a request that had not sent anything yet starts
+  over on another card. The processes share one copy of the experts (C API `ink_open_card`, `ink_pool_bytes`). Metrics
+  `card_up`, `card_losses_total`, `card_reopens_total`; `ARCANGEL_CARD_PROCESSES=0` for one process as before.
+  `ARCANGEL_SESSION_CACHE_ALSO` keeps conversations an earlier build of the library saved.
 - **Qwen4: a stashed conversation keeps the reply written after its prompt.** Switching away kept the conversation
   only up to its last prompt's end, so the next turn read the model's own reply again (agents taking turns on a card:
   ~10 s after a 9,236-token reply). A stash now holds the conversation up to the reply's end, with the state at the

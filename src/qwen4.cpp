@@ -1611,7 +1611,8 @@ GgufTensor slice_tensor(const GgufTensor & t, const Ranges & rows, const Ranges 
 }
 }  // namespace
 
-Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n, const Model * host_from) : q_(q) {
+Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n, const Model * host_from, HostPool * pool) : q_(q) {
+    if (pool && (host_from || tp_n != 1)) throw std::runtime_error("qwen4: a host memory pool is for one whole model");
     if (host_from && (tp_n != 1 || host_from->hp.tp_n != 1))
         throw std::runtime_error("qwen4: shared host experts are for whole models, not tensor-parallel shards");
     if (host_from && host_from->queue().get_context() != q.get_context())
@@ -1818,21 +1819,22 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n, cons
         }
         for (int d = 0; d < 3; ++d) w.ne[d] = t.ne[d];
         w.row_bytes = row_bytes_of(t.type, t.ne[0]);
-        uint8_t * dst = host ? sycl::malloc_host<uint8_t>(t.n_bytes, q_) : sycl::malloc_device<uint8_t>(t.n_bytes, q_);
+        uint8_t * dst = !host ? sycl::malloc_device<uint8_t>(t.n_bytes, q_) : pool ? pool->take(t.n_bytes) : sycl::malloc_host<uint8_t>(t.n_bytes, q_);
         if (!dst) throw std::runtime_error("qwen4: allocation failed for " + t.name);
-        allocs_.push_back(dst);
+        const bool there = host && pool && pool->filled;  // another process loaded it
+        if (!host || !pool) allocs_.push_back(dst);
         const bool rp = host && t.ne[2] > 1 && t.ne[0] % 256 == 0 && !getenv("Q4_NO_EXP_REPACK") &&
                         (t.type == q::IQ3_XXS || t.type == q::IQ3_S || t.type == q::IQ4_XS);
         const bool rpk = host && t.ne[2] > 1 && t.ne[0] % 256 == 0 && !getenv("Q4_NO_EXP_REPACK") && !getenv("Q4_NO_KE") &&
                          (t.type == q::Q4_K || t.type == q::Q5_K || t.type == q::Q6_K);
         if (rp) {
-            repack_experts(t.type, t.data, dst, (int) t.ne[0], (int) t.ne[1], (int) t.ne[2]);
+            if (!there) repack_experts(t.type, t.data, dst, (int) t.ne[0], (int) t.ne[1], (int) t.ne[2]);
             w.ktype = t.type == q::IQ3_XXS ? IQ3_XXSR : t.type == q::IQ3_S ? IQ3_SR : IQ4_XSR;
         } else if (rpk) {
-            repack_experts_k(t.type, t.data, dst, (int) t.ne[0], (int) t.ne[1], (int) t.ne[2]);
+            if (!there) repack_experts_k(t.type, t.data, dst, (int) t.ne[0], (int) t.ne[1], (int) t.ne[2]);
             w.ktype = t.type == q::Q4_K ? Q4_KE : t.type == q::Q5_K ? Q5_KE : Q6_KE;
         } else if (host) {
-            std::memcpy(dst, t.data, t.n_bytes);
+            if (!there) std::memcpy(dst, t.data, t.n_bytes);
         } else {
             q_.memcpy(dst, t.data, t.n_bytes).wait();
         }
@@ -1934,6 +1936,17 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n, cons
         hp.n_ff_exp /= tp_n;
         hp.n_ff_shexp /= tp_n;
     }
+}
+
+size_t Model::pool_bytes(const std::string & path) {
+    const GgufFile f(path);
+    if (!f.find("general.architecture") || f.get("general.architecture").s != "qwen4exp") return 0;
+    size_t n = 0;
+    const int blocks = (int) f.get("qwen4exp.block_count").as_int();
+    for (int il = 0; il < blocks; ++il)
+        for (const char * w : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"})
+            n += HostPool::padded(need(f, "blk." + std::to_string(il) + "." + w).n_bytes);
+    return n;
 }
 
 Model::~Model() {
