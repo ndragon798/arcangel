@@ -245,9 +245,10 @@ void * ink_open_card(const char * path, int n_ctx, int prompt_chunk, int kv_bits
                                                        std::to_string(gpus.size()));
         auto h = std::make_unique<Handle>();
         h->q = ink::make_queue();
-        h->imported = std::make_unique<Imported>(h->q.get_context(), mem, (size_t) bytes);
         ink::qwen4::HostPool pool{(uint8_t *) mem, (size_t) bytes, 0, filled != 0};
         h->q4m = std::make_unique<ink::qwen4::Model>(h->q, path, 0, 1, nullptr, &pool);
+        // imported once it is full: with an import in place, writing it page by page is far slower (MB/s, not GB/s)
+        h->imported = std::make_unique<Imported>(h->q.get_context(), mem, (size_t) bytes);
         h->q4 = std::make_unique<ink::qwen4::Engine>(h->q, *h->q4m, n_ctx, prompt_chunk, kv_bits == 8 || kv_bits == 4 ? kv_bits : 16);
         out = h.release();
         return 0;
