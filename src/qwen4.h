@@ -75,11 +75,13 @@ struct HostPool {
     uint8_t * base = nullptr;
     size_t bytes = 0, used = 0;
     bool filled = false;
+    std::vector<std::pair<uint8_t *, size_t>> parts;  // one a weight
     static size_t padded(size_t n) { return (n + 4095) & ~(size_t) 4095; }
     uint8_t * take(size_t n) {
         if (used + padded(n) > bytes) return nullptr;
         uint8_t * p = base + used;
         used += padded(n);
+        parts.push_back({p, padded(n)});
         return p;
     }
 };

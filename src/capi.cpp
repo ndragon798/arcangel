@@ -48,9 +48,15 @@ sycl::context shared_context(const std::vector<sycl::device> & dv) {
 // The experts' shared memory, imported into this process's context (ink_open_card)
 struct Imported {
     sycl::context ctx;
-    void * p;
-    Imported(const sycl::context & c, void * mem, size_t bytes) : ctx(c), p(mem) { ink::host_import(ctx, mem, bytes); }
-    ~Imported() { ink::host_free_raw(ctx, p); }
+    std::vector<void *> ps;
+    explicit Imported(const sycl::context & c) : ctx(c) {}
+    void add(void * p, size_t bytes) {
+        ink::host_import(ctx, p, bytes);
+        ps.push_back(p);
+    }
+    ~Imported() {
+        for (void * p : ps) ink::host_free_raw(ctx, p);
+    }
 };
 
 struct Handle {
@@ -245,10 +251,15 @@ void * ink_open_card(const char * path, int n_ctx, int prompt_chunk, int kv_bits
                                                        std::to_string(gpus.size()));
         auto h = std::make_unique<Handle>();
         h->q = ink::make_queue();
-        ink::qwen4::HostPool pool{(uint8_t *) mem, (size_t) bytes, 0, filled != 0};
+        ink::qwen4::HostPool pool;
+        pool.base = (uint8_t *) mem;
+        pool.bytes = (size_t) bytes;
+        pool.filled = filled != 0;
         h->q4m = std::make_unique<ink::qwen4::Model>(h->q, path, 0, 1, nullptr, &pool);
-        // imported once it is full: with an import in place, writing it page by page is far slower (MB/s, not GB/s)
-        h->imported = std::make_unique<Imported>(h->q.get_context(), mem, (size_t) bytes);
+        // imported once loaded (writing imported memory is slow), weight by weight (the driver refuses one 13 GiB piece,
+        // and a copy never crosses from one import into the next)
+        h->imported = std::make_unique<Imported>(h->q.get_context());
+        for (const auto & [p, n] : pool.parts) h->imported->add(p, n);
         h->q4 = std::make_unique<ink::qwen4::Engine>(h->q, *h->q4m, n_ctx, prompt_chunk, kv_bits == 8 || kv_bits == 4 ? kv_bits : 16);
         out = h.release();
         return 0;
